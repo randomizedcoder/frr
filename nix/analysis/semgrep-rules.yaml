@@ -1,0 +1,162 @@
+# nix/analysis/semgrep-rules.yaml
+#
+# C ruleset for FRR, focused on wire-parsing hazards in the routing daemons
+# (lengths read from a packet flowing into copies/allocations unchecked)
+# plus the generic unsafe-libc set. Every rule has a fixture in
+# semgrep-tests/ (ruleid: must match, ok: must not), run by semgrep.nix
+# before the scan.
+rules:
+  # ── Packet-derived lengths ───────────────────────────────────────────
+  - id: stream-len-to-memcpy-unchecked
+    languages: [c]
+    severity: WARNING
+    message: >-
+      Length read from a stream is used as a memcpy/stream_get size with no
+      comparison against a bound in between. Check it against the
+      destination size and STREAM_READABLE() first.
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              $L = stream_getc($S);
+              ...
+          - pattern-inside: |
+              $L = stream_getw($S);
+              ...
+          - pattern-inside: |
+              $L = stream_getl($S);
+              ...
+      # A comparison involving $L before the copy (in the same or an
+      # enclosing block) counts as a bound check.
+      - pattern-not-inside: |
+          if (<... $L ...>) $STMT;
+          ...
+      - pattern-either:
+          - pattern: memcpy($D, $SRC, $L)
+          - pattern: memmove($D, $SRC, $L)
+          - pattern: stream_get($D, $S2, $L)
+
+  - id: ntohs-len-to-memcpy
+    languages: [c]
+    severity: WARNING
+    message: >-
+      ntohs()/ntohl() of wire data used directly as a copy length. Validate
+      it against the buffer and destination sizes first.
+    pattern-either:
+      - pattern: memcpy($D, $S, ntohs(...))
+      - pattern: memcpy($D, $S, ntohl(...))
+      - pattern: memmove($D, $S, ntohs(...))
+      - pattern: stream_get($D, $S, ntohs(...))
+
+  - id: copy-len-subtraction
+    languages: [c]
+    severity: INFO
+    message: >-
+      Copy length is a subtraction; if the subtrahend can exceed the
+      minuend (e.g. a header length larger than the packet) the unsigned
+      result wraps to a huge size.
+    pattern-either:
+      - pattern: memcpy($D, $S, $A - $B)
+      - pattern: memmove($D, $S, $A - $B)
+      - pattern: stream_get($D, $S, $A - $B)
+      - pattern: stream_forward_getp($S, $A - $B)
+
+  - id: snprintf-accumulate-offset
+    languages: [c]
+    severity: WARNING
+    message: >-
+      snprintf()'s return value (the would-be length, not the written
+      length) is accumulated into an offset. On truncation the offset
+      passes the buffer end and the next `buf + off, size - off` call
+      writes out of bounds. Use the clamped result or strlcat/bprintfrr.
+    patterns:
+      - pattern-either:
+          - pattern: $N += snprintf($B + $N, ...)
+          - pattern: $N += snprintf(&$B[$N], ...)
+          - pattern: $N += snprintf($B + $N, ...);
+          - pattern: $N += vsnprintf($B + $N, ...)
+
+  - id: fixed-array-stream-get
+    languages: [c]
+    severity: INFO
+    message: >-
+      stream_get() into a fixed-size local array with a non-constant
+      length; make sure the length is bounded by sizeof() of the array.
+    patterns:
+      - pattern-inside: |
+          $T $ARR[$N];
+          ...
+      - pattern: stream_get($ARR, $S, $LEN)
+      - metavariable-pattern:
+          metavariable: $LEN
+          patterns:
+            - pattern-not: sizeof(...)
+            - pattern-not-regex: ^[0-9A-Z_]+$
+
+  # ── Generic unsafe libc ──────────────────────────────────────────────
+  - id: unsafe-sprintf
+    languages: [c]
+    severity: WARNING
+    message: sprintf() has no bound; use snprintfrr()/snprintf().
+    pattern: sprintf(...)
+
+  - id: unsafe-strcpy-strcat
+    languages: [c]
+    severity: WARNING
+    message: strcpy()/strcat() have no bound; use strlcpy()/strlcat().
+    pattern-either:
+      - pattern: strcpy(...)
+      - pattern: strcat(...)
+
+  - id: strncpy-usage
+    languages: [c]
+    severity: INFO
+    message: >-
+      strncpy() does not NUL-terminate on truncation; FRR provides strlcpy().
+    pattern: strncpy(...)
+
+  - id: potential-format-string
+    languages: [c]
+    severity: WARNING
+    message: Non-literal format string passed to a printf-family function.
+    patterns:
+      - pattern-either:
+          - pattern: printf($FMT)
+          - pattern: fprintf($F, $FMT)
+          - pattern: syslog($P, $FMT)
+          - pattern: vty_out($V, $FMT)
+          - pattern: zlog_debug($FMT)
+          - pattern: zlog_warn($FMT)
+          - pattern: zlog_err($FMT)
+          - pattern: zlog_info($FMT)
+      - pattern-not: printf("...")
+      - pattern-not: fprintf($F, "...")
+      - pattern-not: syslog($P, "...")
+      - pattern-not: vty_out($V, "...")
+      - pattern-not: zlog_debug("...")
+      - pattern-not: zlog_warn("...")
+      - pattern-not: zlog_err("...")
+      - pattern-not: zlog_info("...")
+
+  - id: atoi-usage
+    languages: [c]
+    severity: INFO
+    message: atoi()/atol() have no error reporting; use strtol()/strtoul().
+    pattern-either:
+      - pattern: atoi(...)
+      - pattern: atol(...)
+
+  - id: alloca-usage
+    languages: [c]
+    severity: WARNING
+    message: alloca() with a runtime size can overflow the stack.
+    pattern: alloca(...)
+
+  - id: assert-side-effect
+    languages: [c]
+    severity: WARNING
+    message: >-
+      Side effect inside assert(); it disappears under NDEBUG.
+    pattern-either:
+      - pattern: assert(<... $X++ ...>)
+      - pattern: assert(<... $X-- ...>)
+      - pattern: assert(<... $X = $Y ...>)
