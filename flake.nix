@@ -24,6 +24,17 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
+    microvm = {
+      url = "github:astro/microvm.nix/4876e2ae2de6ce225f4ccf664ae441128aa3f03a";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    # FRR source for the microVM labs (nix/labs/isis-flex-algo). Override
+    # it to test a branch without touching this checkout, e.g.
+    #   --override-input frr-lab-src 'git+file:///path/to/frr?ref=my-branch'
+    frr-lab-src = {
+      url = "github:FRRouting/frr";
+      flake = false;
+    };
     # semgrep from nixos-unstable currently fails to build (patchelf on
     # semgrep-core); take it from the stable channel until that is fixed.
     nixpkgs-semgrep.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -37,6 +48,8 @@
       nixpkgs,
       flake-utils,
       nixpkgs-semgrep,
+      microvm,
+      frr-lab-src,
     }:
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (
       system:
@@ -54,11 +67,12 @@
         src = lib.cleanSourceWith {
           src = self;
           filter =
-            path: _type:
+            path: fileType:
             let
               rel = lib.removePrefix (toString self + "/") (toString path);
             in
-            !(rel == "nix" || lib.hasPrefix "nix/" rel || rel == "flake.nix" || rel == "flake.lock");
+            lib.cleanSourceFilter path fileType
+            && !(rel == "nix" || lib.hasPrefix "nix/" rel || rel == "flake.nix" || rel == "flake.lock");
         };
 
         ctx = import ./nix/lib.nix { inherit pkgs lib src; };
@@ -73,6 +87,38 @@
         checks = import ./nix/checks {
           inherit pkgs;
           src = self;
+        };
+
+        bgpLab = import ./nix/labs/bgp-link-bandwidth {
+          inherit
+            ctx
+            frr
+            microvm
+            nixpkgs
+            ;
+        };
+
+        # Multi-router labs (nix/microvm), running FRR built from frr-lab-src.
+        microvmLib = import ./nix/microvm {
+          inherit
+            pkgs
+            lib
+            microvm
+            nixpkgs
+            ;
+        };
+        frrLab = import ./nix/derivation.nix {
+          ctx = import ./nix/lib.nix {
+            inherit pkgs lib;
+            src = frr-lab-src;
+          };
+          src = frr-lab-src;
+          doCheck = false;
+          pnameSuffix = "-lab";
+        };
+        isisFlexAlgoLab = import ./nix/labs/isis-flex-algo {
+          inherit microvmLib;
+          frr = frrLab;
         };
       in
       {
@@ -107,12 +153,37 @@
           fuzz = analysis.fuzzers; # harnesses + corpora + run-fuzzers
           inherit (analysis) fuzz-run; # bounded sandboxed run, collect crashes
         }
-        // shellCommands.packages;
-
-        checks = checks // {
-          inherit frr;
-          inherit (analysis) fuzz-replay triage-tests;
+        // shellCommands.packages
+        // lib.optionalAttrs (system == "x86_64-linux") {
+          bgp-link-bandwidth = bgpLab.runner;
+          frr-lab = frrLab;
+          isis-flex-algo = isisFlexAlgoLab.runner;
         };
+
+        checks =
+          checks
+          // {
+            inherit frr;
+            inherit (analysis) fuzz-replay triage-tests;
+          }
+          // lib.optionalAttrs (system == "x86_64-linux") {
+            bgp-link-bandwidth = bgpLab.check;
+            isis-flex-algo = isisFlexAlgoLab.check;
+          };
+
+        apps = lib.optionalAttrs (system == "x86_64-linux") (
+          isisFlexAlgoLab.apps
+          // {
+            bgp-link-bandwidth = {
+              type = "app";
+              program = "${bgpLab.runner}/bin/bgp-link-bandwidth";
+            };
+            test-bgp-link-bandwidth = {
+              type = "app";
+              program = "${bgpLab.runner}/bin/test-bgp-link-bandwidth";
+            };
+          }
+        );
 
         devShells.default = devshell;
 

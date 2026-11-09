@@ -18,6 +18,44 @@
         "type": "github"
       }
     },
+    "frr-lab-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1793216116,
+        "narHash": "sha256-0KUZeb8GPAT3ZiZghgtr5tK+P/tMkHg5vzOJWogFj8g=",
+        "owner": "FRRouting",
+        "repo": "frr",
+        "rev": "b252ad867eaa67b0380e9dda5ec51fc09bc9f6d9",
+        "type": "github"
+      },
+      "original": {
+        "owner": "FRRouting",
+        "repo": "frr",
+        "type": "github"
+      }
+    },
+    "microvm": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "spectrum": "spectrum"
+      },
+      "locked": {
+        "lastModified": 1792810338,
+        "narHash": "sha256-0DS+A3BsygKRpKe0qmUWVDSfKqpIHZCpHJagAklE0o4=",
+        "owner": "astro",
+        "repo": "microvm.nix",
+        "rev": "4876e2ae2de6ce225f4ccf664ae441128aa3f03a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "astro",
+        "repo": "microvm.nix",
+        "rev": "4876e2ae2de6ce225f4ccf664ae441128aa3f03a",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1792773339,
@@ -53,8 +91,26 @@
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
+        "frr-lab-src": "frr-lab-src",
+        "microvm": "microvm",
         "nixpkgs": "nixpkgs",
         "nixpkgs-semgrep": "nixpkgs-semgrep"
+      }
+    },
+    "spectrum": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1786032750,
+        "narHash": "sha256-+Ba/kIn5BjvV7PN8bWOo7RoqgTY/Yv2M7qeMf3wS2Ag=",
+        "ref": "refs/heads/main",
+        "rev": "77d2389874bb092b8dbf05ecc5b1030372e80e98",
+        "revCount": 1417,
+        "type": "git",
+        "url": "https://spectrum-os.org/git/spectrum"
+      },
+      "original": {
+        "type": "git",
+        "url": "https://spectrum-os.org/git/spectrum"
       }
     },
     "systems": {

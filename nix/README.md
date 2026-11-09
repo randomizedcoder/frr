@@ -20,6 +20,9 @@ nix build .#fuzz && FUZZ_TIME=600 ./result/bin/run-fuzzers
 
 nix flake check                     # nix-fmt, deadnix, statix, frr, triage tests, fuzz replay
 nix fmt                             # format the Nix files
+
+nix run path:.#test-bgp-link-bandwidth -- --accel auto
+nix run path:.#bgp-link-bandwidth     # interactive FRR and GoBGP microVMs
 ```
 
 ## Targets
@@ -38,6 +41,89 @@ nix fmt                             # format the Nix files
 | `fuzz` | libFuzzer harnesses, seed corpora and `bin/run-fuzzers` (see `analysis/fuzz/README.md`). |
 | `fuzz-run` | Runs each harness for 20 s in the sandbox and collects crashes and reproductions. |
 | `frr-configure`, `frr-build`, `frr-check`, `frr-compdb`, `frr-help` | Dev-shell helper commands. |
+| `bgp-link-bandwidth` | Builds the paired FRR/GoBGP microVM launcher; `nix run` starts an interactive lab. |
+| `test-bgp-link-bandwidth` (app) | Boots the same guests, verifies both bandwidth communities and independent withdrawals, and saves evidence. |
+
+## BGP interoperability lab
+
+The x86_64 Linux lab uses `microvm.nix` and QEMU with an isolated Unix
+datagram link between two guests. FRR comes from this checkout. GoBGP
+advertises `5.5.5.0/24` with `LB:65001:750000000` (6 Gbit/s) and
+`6.6.6.0/24` at 200 Gbit/s by default. The latter encodes as 24999999488 bytes/s
+after IEEE binary32 rounding. These attributes do not require a 200 Gbit/s
+host interface.
+
+Set `bandwidth6Gbps` in [topology.nix](labs/bgp-link-bandwidth/topology.nix)
+to the desired whole-number Gbit/s value (for example, `100` or `400`), then
+rerun the lab. Nix converts it to bytes/s and the startup injector passes it
+to gobgpd through `gobgp global rib add ... lb 65001 VALUE`. The automated
+checks use the same value, including IEEE binary32 rounding. The bandwidth
+for `5.5.5.0/24` is configured separately in the same file.
+
+```sh
+nix run path:.#test-bgp-link-bandwidth -- --accel auto
+nix run path:.#test-bgp-link-bandwidth -- --accel tcg --output /tmp/bgp-evidence
+nix build path:.#checks.x86_64-linux.bgp-link-bandwidth -L
+nix run path:.#bgp-link-bandwidth
+```
+
+`auto` selects KVM when accessible and otherwise software emulation (TCG).
+The cached flake check requires a builder with the `kvm` system feature.
+Building `packages.bgp-link-bandwidth` prepares guests without booting them;
+the test app always performs a fresh run. A new evidence directory contains
+the summary, per-guest boot logs, command transcripts, initial RIB JSON,
+configurations, daemon versions, and service journals. Without `--output`,
+evidence goes under `$XDG_CACHE_HOME/frr-bgp-lab` or
+`~/.cache/frr-bgp-lab`. `--timeout` sets the overall startup/test deadline
+in seconds (default 600); interactive input begins after convergence and
+has no time limit. `--output` must name a directory that does not yet exist.
+
+At the interactive prompt, run commands in either guest:
+
+```text
+frr vtysh -c 'show bgp ipv4 unicast 6.6.6.0/24'
+gobgp gobgp global rib
+quit
+```
+
+The test also restarts gobgpd and verifies that both routes are injected
+again. The launcher stops both guests on exit. It requires no host root, TAP
+interfaces, bridge, or open management TCP ports. Its root command agent
+is exposed only over per-run Unix sockets. Guests share `/nix/store` and
+use disposable runtime state. The lab patches a GoBGP 4.10.0 CLI argument
+count bug for `lb ASN BANDWIDTH` and runs a regression test during that
+package's build. The daemon remains the pinned Nixpkgs GoBGP daemon.
+See [the design](bgp-link-bandwidth-design.md) for the topology and encoding.
+
+## Multi-router microVM labs
+
+`nix/microvm` builds labs of N FRR routers joined by point-to-point links.
+Each link is a pair of QEMU `dgram` netdevs over per-run Unix sockets, so a
+lab needs `/dev/kvm` (or TCG) but no root, TAP, or bridge, and link-local
+multicast (IS-IS, OSPF) passes untouched. The host drives each guest
+through a virtio-serial command agent. `mkLab` takes the nodes (NixOS
+modules setting `frrLab.package` and `frrLab.daemons.<daemon>`), the links
+and a Python test module, and returns a runner, a `kvm` flake check and two
+apps. Node *i* (sorted by name) gets loopback `10.0.0.i/32` and sysid
+`0000.0000.00ii`; link *j* is `10.255.j.0/30`; the interface towards a peer
+is `eth-<peer>`. mgmtd and zebra always run. Sanitizer reports from
+ASan/UBSan builds are collected with the other evidence.
+
+The labs run FRR built from the `frr-lab-src` input (pinned upstream
+master; `nix build .#frr-lab`), so the same lab tests any branch:
+
+```sh
+nix run path:.#test-isis-flex-algo                 # pinned master
+nix run path:.#test-isis-flex-algo --override-input frr-lab-src \
+  'git+file:///home/das/Downloads/frr?ref=pr/isis-router-cap-fad-too-large'
+nix run path:.#isis-flex-algo                      # interactive: rt1 vtysh -c '...'
+```
+
+`isis-flex-algo` (three routers in a triangle) checks that a Flex-Algo
+definition too large to encode (rt1, priority 200, admin groups at bit
+positions 1022/1023) is never advertised and never elected: every router
+must decode every Router Capability and elect rt2's definition. Evidence
+goes under `~/.cache/frr-microvm/<lab>/`.
 
 Each analysis output contains:
 
@@ -63,6 +149,9 @@ nix/
   devshell.nix            mkShell + helpers
   shell-commands.nix      frr-* helper scripts (writeShellApplication)
   checks/                 nix-fmt, deadnix, statix
+  labs/bgp-link-bandwidth/ microVM guests, isolated paired runner, BGP assertions
+  microvm/                mkLab: N-router microVM labs (guest, frr module, agent, runner)
+  labs/isis-flex-algo/    3-router IS-IS Flex-Algo election lab (PR #24057)
   analysis/
     default.nix           aggregator: mkCompileDbReport, mkSourceReport, mkAggregate
     roots.nix             analysed directories + generated-file regex

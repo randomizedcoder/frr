@@ -1,0 +1,12 @@
+diff --git a/cmd/gobgp/global.go b/cmd/gobgp/global.go
+--- a/cmd/gobgp/global.go
++++ b/cmd/gobgp/global.go
+@@ -397,7 +397,7 @@
+ func lbParser(args []string) ([]bgp.ExtendedCommunityInterface, error) {
+-	if len(args) != 2 || args[0] != extCommNameMap[ctLb] {
++	if len(args) != 3 || args[0] != extCommNameMap[ctLb] {
+ 		return nil, fmt.Errorf("invalid link-bandwidth")
+ 	}
+ 
+ 	as, err := strconv.ParseUint(args[1], 10, 16)
+ 	if err != nil {
