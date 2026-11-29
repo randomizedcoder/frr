@@ -5,6 +5,7 @@ endif
 
 if BFDD
 check_PROGRAMS += tests/bfdd/test_bfdd_cli_xpath
+check_PROGRAMS += tests/bfdd/test_bfdd_ptm_read
 endif
 tests_bfdd_test_bfdd_cli_xpath_CFLAGS = $(TESTS_CFLAGS)
 # bfdd_cli.c is built into the test with the northbound calls it makes
@@ -19,3 +20,9 @@ tests_bfdd_test_bfdd_cli_xpath_SOURCES = \
 	bfdd/bfdd_cli.c \
 	# end
 EXTRA_DIST += tests/bfdd/test_bfdd_cli_xpath.py
+
+tests_bfdd_test_bfdd_ptm_read_CFLAGS = $(TESTS_CFLAGS)
+tests_bfdd_test_bfdd_ptm_read_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_bfdd_test_bfdd_ptm_read_LDADD = bfdd/libbfd.a $(ALL_TESTS_LDADD)
+tests_bfdd_test_bfdd_ptm_read_SOURCES = tests/bfdd/test_bfdd_ptm_read.c
+EXTRA_DIST += tests/bfdd/test_bfdd_ptm_read.py
