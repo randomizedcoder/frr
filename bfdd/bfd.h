@@ -329,7 +329,7 @@ struct bfd_session_stats {
  */
 struct bfd_profile {
 	/** Profile name. */
-	char name[64];
+	char name[BFD_PROFILE_NAME_LEN + 1];
 
 	/** Session detection multiplier. */
 	uint8_t detection_multiplier;
