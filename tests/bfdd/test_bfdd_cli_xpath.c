@@ -20,7 +20,8 @@
  *    path must be the session xpath plus its leaf;
  *  - refused: no changes and no apply.
  *
- * gen_bfd_key() must then keep every VRF name the commands accept.
+ * gen_bfd_key() must then keep every VRF name the commands accept, and
+ * a profile must be found by every name the YANG model accepts.
  *
  * Each case runs in a child process so that a sanitizer abort or a crash
  * fails only that case.
@@ -226,6 +227,22 @@ static const struct key_case key_cases[] = {
 	{ "session key, vrf name of 4 bytes", POSITIVE, 4, 4 },
 	{ "session key, vrf name of VRF_NAMSIZ - 1", BOUNDARY, VRFMAX - 1, VRFMAX - 1 },
 	{ "session key, vrf name of VRF_NAMSIZ", BOUNDARY, VRFMAX, VRFMAX },
+};
+
+/* frr-bfdd.yang profile-name: length 1..64 */
+#define PROFMAX 64
+
+struct profile_case {
+	const char *description;
+	enum kind kind;
+	int name_len;
+	bool expected; /* bfd_profile_lookup() finds the new profile */
+};
+
+static const struct profile_case profile_cases[] = {
+	{ "profile, name of 1 byte", POSITIVE, 1, true },
+	{ "profile, name of 63 bytes", BOUNDARY, PROFMAX - 1, true },
+	{ "profile, name of 64 bytes", BOUNDARY, PROFMAX, true },
 };
 
 /* bfdd.c globals, needed to link bfdd/libbfd.a */
@@ -480,6 +497,32 @@ static int run_key_table(void)
 	return failures;
 }
 
+static int run_profile_table(void)
+{
+	char name[PROFMAX + 1];
+	int failures = 0;
+
+	TAILQ_INIT(&bplist);
+	bglobal.bg_shutdown = true; /* no sessions to detach from */
+	for (size_t i = 0; i < array_size(profile_cases); i++) {
+		const struct profile_case *tc = &profile_cases[i];
+		struct bfd_profile *bp;
+		bool got;
+
+		memset(name, 'p', tc->name_len);
+		name[tc->name_len] = '\0';
+		bp = bfd_profile_new(name);
+		got = bp && bfd_profile_lookup(name) == bp;
+		printf("[%-8s] %s ... %s\n", kind2str[tc->kind], tc->description,
+		       got == tc->expected ? "OK" : "failed");
+		if (got != tc->expected)
+			failures++;
+		if (bp)
+			bfd_profile_free(bp, false);
+	}
+	return failures;
+}
+
 int main(int argc, char **argv)
 {
 	int failures;
@@ -496,6 +539,8 @@ int main(int argc, char **argv)
 	printf("bfdd CLI xpath tests\n\n");
 	failures = run_table(tcases, array_size(tcases));
 	failures += run_key_table();
-	printf("\n%d of %zu cases failed\n", failures, array_size(tcases) + array_size(key_cases));
+	failures += run_profile_table();
+	printf("\n%d of %zu cases failed\n", failures,
+	       array_size(tcases) + array_size(key_cases) + array_size(profile_cases));
 	return failures ? 1 : 0;
 }
