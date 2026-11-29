@@ -294,7 +294,7 @@ static int bfd_session_create(struct nb_cb_create_args *args, bool mhop, uint32_
 			}
 			/* Fill the session key. */
 			sbfd_session_get_key(mhop, args->dnode, &bs->key);
-			strlcpy(bs->bfd_name, bfd_name, BFD_NAME_SIZE);
+			strlcpy(bs->bfd_name, bfd_name, sizeof(bs->bfd_name));
 
 			if (yang_dnode_exists(args->dnode, "srv6-encap-data")) {
 				yang_dnode_iterate(segment_list_iter_cb, bs, args->dnode,
