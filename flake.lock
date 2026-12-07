@@ -1,5 +1,26 @@
 {
   "nodes": {
+    "borrir": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796616287,
+        "narHash": "sha256-wdDVoXzUveWmQv2Y86fKviLXI6E+dcttRl0I9dTxzRA=",
+        "owner": "fzakaria",
+        "repo": "borrir",
+        "rev": "1790d74c7335ebb0fed9173d60cffad94fcecd02",
+        "type": "github"
+      },
+      "original": {
+        "owner": "fzakaria",
+        "repo": "borrir",
+        "rev": "1790d74c7335ebb0fed9173d60cffad94fcecd02",
+        "type": "github"
+      }
+    },
     "flake-utils": {
       "inputs": {
         "systems": "systems"
@@ -90,6 +111,7 @@
     },
     "root": {
       "inputs": {
+        "borrir": "borrir",
         "flake-utils": "flake-utils",
         "frr-lab-src": "frr-lab-src",
         "microvm": "microvm",

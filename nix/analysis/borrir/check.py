@@ -1,0 +1,191 @@
+"""borrIR (github:fzakaria/borrir) over the C files in a compilation database.
+
+usage: check.py COMPILE_DB_DIR OUTPUT_DIR ROOTS_REGEX GENERATED_REGEX
+       check.py --files OUTPUT_DIR FILE.c...
+
+Per file:
+  clang -O0 -Xclang -disable-O0-optnone -gline-tables-only   one IR function per C function
+  opt inferattrs, sroa, mem2reg, function-attrs              SSA, readonly/captures on libc calls
+  ownership.annotate()                                       FRR's alloc/free pairs
+  borrir check --escape-on-call --assume-external-reads
+
+Line tables map each diagnostic back to the C source. Writes:
+  report.txt     file:line:col: severity: message (in fn) [code]   (triage reads this)
+  detail.txt     the same findings with borrIR's secondary locations
+  by-check.txt, count.txt, coverage.txt, failed.txt
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+
+import ownership
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PASSES = "-passes=inferattrs,function(sroa,mem2reg),cgscc(function-attrs)"
+KEEP = re.compile(r"-[IDU].|-std=|-fms-extensions")
+PAIRED = ("-I", "-D", "-U", "-isystem", "-iquote", "-include")
+NODE = re.compile(r"^!(\d+) = (?:distinct )?!(DILocation|DISubprogram|DILexicalBlock\w*|DIFile)\((.*)\)$")
+
+
+class Failed(Exception):
+    pass
+
+
+def keep_flags(argv):
+    out, i = [], 0
+    while i < len(argv):
+        if argv[i] in PAIRED:
+            out += argv[i:i + 2]
+            i += 1
+        elif KEEP.match(argv[i]):
+            out.append(argv[i])
+        i += 1
+    return out
+
+
+def load_units(db_dir, roots, generated):
+    """(file, directory, flags), one per file."""
+    with open(os.path.join(db_dir, "compile_commands.json")) as fh:
+        db = json.load(fh)
+    units = {}
+    for e in db:
+        rel = os.path.relpath(e["file"], db_dir)
+        if re.match(f"({roots})/.*\\.c$", rel) and not re.search(generated, rel):
+            units.setdefault(rel, (rel, e["directory"], keep_flags(e["arguments"][1:])))
+    return [units[k] for k in sorted(units)]
+
+
+class Lines:
+    """IR line -> (file, line, col) of the C source, from the !dbg metadata."""
+
+    def __init__(self, text):
+        self.ir = text.split("\n")
+        self.nodes = {}
+        for l in self.ir:
+            m = NODE.match(l)
+            if m:
+                self.nodes[m.group(1)] = m.group(3)
+
+    def _field(self, node, name):
+        m = re.search(rf'\b{name}: (?:!(\d+)|"([^"]*)"|(\d+))', self.nodes.get(node, ""))
+        return m and next(g for g in m.groups() if g is not None)
+
+    def source(self, irline):
+        m = re.search(r"!dbg !(\d+)", self.ir[irline - 1])
+        # no location of its own (e.g. an argument): the enclosing function's
+        n = irline
+        while not m and n > 0:
+            n -= 1
+            if self.ir[n - 1].startswith("define "):
+                m = re.search(r"!dbg !(\d+)", self.ir[n - 1])
+                break
+        if not m:
+            return None
+        loc = m.group(1)
+        line, col = self._field(loc, "line"), self._field(loc, "column")
+        owner = self._field(loc, "file") and loc or self._field(loc, "scope")
+        f = owner and self._field(owner, "file")
+        name = f and self._field(f, "filename")
+        if not name or not line:
+            return None
+        return os.path.normpath(name), int(line), int(col or 1)
+
+
+def run(cmd, cwd, what):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=600)
+    if r.returncode:
+        err = next((l for l in r.stderr.splitlines() if "error" in l), r.stderr[-200:])
+        raise Failed(f"{what}: {err.strip()}")
+    return r.stdout
+
+
+def check_unit(unit, rules):
+    rel, cwd, flags = unit
+    with tempfile.TemporaryDirectory() as tmp:
+        o0, ssa, ll = (os.path.join(tmp, n) for n in ("o0.ll", "ssa.ll", "final.ll"))
+        run(["clang", "-S", "-emit-llvm", "-O0", "-Xclang", "-disable-O0-optnone",
+             "-gline-tables-only", "-w", *flags, rel, "-o", o0], cwd, "clang")
+        run(["opt", PASSES, "-S", o0, "-o", ssa], cwd, "opt")
+        with open(ssa) as fh:
+            text = ownership.annotate(fh.read(), rules)
+        with open(ll, "w") as fh:
+            fh.write(text)
+        r = subprocess.run(["borrir", "check", "--format", "json", "--escape-on-call",
+                            "--assume-external-reads", ll],
+                           capture_output=True, text=True, timeout=1800)
+        try:
+            res = json.loads(r.stdout)
+        except ValueError:
+            raise Failed(f"borrir: {(r.stderr or r.stdout)[-200:].strip()}")
+    if isinstance(res, list):
+        res = res[0]
+    lines, out = Lines(text), []
+    for d in res["diagnostics"]:
+        if d["code"] == "E0000":
+            raise Failed(f"borrir parse: {d['message']}: {d['span'].get('text', '').strip()[:150]}")
+        src = lines.source(d["span"]["line"]) or (rel, 0, 0)
+        extra = [(lines.source(s["span"]["line"]), s["message"], s["span"]["text"].strip())
+                 for s in d["secondary"]]
+        out.append((src, d["severity"], d["code"], (d["function"] or "").lstrip("@"),
+                    d["message"], d["span"].get("text", "").strip(), extra))
+    return out, res["functions_checked"]
+
+
+def write(outdir, units, rules):
+    def one(u):
+        try:
+            return u, check_unit(u, rules), None
+        except (Failed, subprocess.TimeoutExpired) as e:
+            return u, None, str(e).replace("\n", " ")
+
+    jobs = int(os.environ.get("NIX_BUILD_CORES") or 0) or os.cpu_count() or 4
+    found, failed, functions = {}, [], 0
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        for u, res, err in pool.map(one, units):
+            if err:
+                failed.append(f"{u[0]}: {err}")
+                continue
+            functions += res[1]
+            for (f, line, col), sev, code, fn, msg, ir, extra in res[0]:
+                key = f"{f}:{line}:{col}: {sev}: {msg} (in {fn}) [{code}]"
+                body = f"    {ir}\n" + "".join(
+                    f"    {'%s:%d' % s[:2] if s else '?'}: {m}\n        {t}\n" for s, m, t in extra)
+                found.setdefault(key, (code, body))
+
+    def emit(name, lines):
+        with open(os.path.join(outdir, name), "w") as fh:
+            fh.writelines(l + "\n" for l in lines)
+
+    keys = sorted(found)
+    emit("report.txt", keys)
+    emit("detail.txt", [f"{k}\n{found[k][1]}" for k in sorted(keys, key=lambda k: (found[k][0], k))])
+    emit("by-check.txt", [f"{n:6} {c}" for c, n in sorted(Counter(found[k][0] for k in keys).items())])
+    emit("count.txt", [str(len(keys))])
+    emit("failed.txt", failed)
+    emit("coverage.txt", [f"  files={len(units)} checked={len(units) - len(failed)} "
+                          f"failed={len(failed)} functions={functions}"])
+    for n in ("coverage.txt", "by-check.txt"):
+        print(open(os.path.join(outdir, n)).read(), end="")
+    if units and len(failed) == len(units):
+        sys.exit(f"no file could be checked; first: {failed[0]}")
+
+
+def main():
+    rules = ownership.load_rules(os.path.join(HERE, "ownership.json"))
+    if sys.argv[1] == "--files":
+        outdir = sys.argv[2]
+        units = [(f, os.getcwd(), []) for f in sys.argv[3:]]
+    else:
+        db, outdir, roots, generated = sys.argv[1:5]
+        units = load_units(db, roots, generated)
+    write(outdir, units, rules)
+
+
+if __name__ == "__main__":
+    main()

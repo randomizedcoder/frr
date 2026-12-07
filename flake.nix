@@ -38,6 +38,11 @@
     # semgrep from nixos-unstable currently fails to build (patchelf on
     # semgrep-core); take it from the stable channel until that is fixed.
     nixpkgs-semgrep.url = "github:NixOS/nixpkgs/nixos-26.05";
+    # LLVM-IR borrow checker (nix/analysis/borrir.nix), pinned by rev.
+    borrir = {
+      url = "github:fzakaria/borrir/1790d74c7335ebb0fed9173d60cffad94fcecd02";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   # Linux-only: zebra's netlink dataplane, libcap and the sanitizer /
@@ -50,6 +55,7 @@
       nixpkgs-semgrep,
       microvm,
       frr-lab-src,
+      borrir,
     }:
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (
       system:
@@ -82,7 +88,16 @@
         shellCommands = import ./nix/shell-commands.nix { inherit ctx; };
         devshell = import ./nix/devshell.nix { inherit ctx shellCommands; };
 
-        analysis = import ./nix/analysis { inherit ctx src; };
+        analysis = import ./nix/analysis {
+          inherit ctx src;
+          borrir = borrir.packages.${system}.default;
+        };
+        # The same analysis of frr-lab-src, i.e. of any branch or revision.
+        labAnalysis = import ./nix/analysis {
+          ctx = labCtx;
+          src = frr-lab-src;
+          borrir = borrir.packages.${system}.default;
+        };
 
         checks = import ./nix/checks {
           inherit pkgs;
@@ -107,16 +122,25 @@
             nixpkgs
             ;
         };
+        labCtx = import ./nix/lib.nix {
+          inherit pkgs lib;
+          src = frr-lab-src;
+        };
         frrLab = import ./nix/derivation.nix {
-          ctx = import ./nix/lib.nix {
-            inherit pkgs lib;
-            src = frr-lab-src;
-          };
+          ctx = labCtx;
           src = frr-lab-src;
           doCheck = false;
           pnameSuffix = "-lab";
         };
         isisFlexAlgoLab = import ./nix/labs/isis-flex-algo {
+          inherit microvmLib;
+          frr = frrLab;
+        };
+        ospfTeAsRiLab = import ./nix/labs/ospf-te-as-ri {
+          inherit microvmLib;
+          frr = frrLab;
+        };
+        bgpRpkiLab = import ./nix/labs/bgp-rpki {
           inherit microvmLib;
           frr = frrLab;
         };
@@ -144,6 +168,10 @@
           analysis-gcc-warnings = analysis.gcc-warnings;
           analysis-gcc-analyzer = analysis.gcc-analyzer;
 
+          # LLVM-IR borrow checker: this tree, and frr-lab-src.
+          analysis-borrir = analysis.borrir;
+          analysis-borrir-lab = labAnalysis.borrir;
+
           # Dynamic analysis: sanitizer builds running `make check`.
           analysis-sanitizers = analysis.sanitizers;
           analysis-tsan = analysis.thread-sanitizer;
@@ -158,21 +186,27 @@
           bgp-link-bandwidth = bgpLab.runner;
           frr-lab = frrLab;
           isis-flex-algo = isisFlexAlgoLab.runner;
+          ospf-te-as-ri = ospfTeAsRiLab.runner;
+          bgp-rpki = bgpRpkiLab.runner;
         };
 
         checks =
           checks
           // {
             inherit frr;
-            inherit (analysis) fuzz-replay triage-tests;
+            inherit (analysis) fuzz-replay triage-tests borrir-selftest;
           }
           // lib.optionalAttrs (system == "x86_64-linux") {
             bgp-link-bandwidth = bgpLab.check;
             isis-flex-algo = isisFlexAlgoLab.check;
+            ospf-te-as-ri = ospfTeAsRiLab.check;
+            bgp-rpki = bgpRpkiLab.check;
           };
 
         apps = lib.optionalAttrs (system == "x86_64-linux") (
           isisFlexAlgoLab.apps
+          // ospfTeAsRiLab.apps
+          // bgpRpkiLab.apps
           // {
             bgp-link-bandwidth = {
               type = "app";

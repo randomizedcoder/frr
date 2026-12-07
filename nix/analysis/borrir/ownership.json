@@ -1,0 +1,22 @@
+[
+  {"description": "memory.h allocators", "match": "q(malloc|calloc|strdup)", "returns": "alloc", "borrows": "all"},
+  {"description": "qrealloc frees the old pointer", "match": "qrealloc", "returns": "alloc", "frees": 1},
+  {"description": "qfree(mt, ptr)", "match": "qfree", "frees": 1},
+  {"description": "qcountfree only does the accounting", "match": "qcountfree", "borrows": "all"},
+
+  {"description": "new streams", "match": "stream_(new|new_expandable|dup|dupcat)", "returns": "alloc", "borrows": "all"},
+  {"description": "stream_free(s)", "match": "stream_free", "frees": 0},
+  {"description": "stream accessors", "match": "stream_(put|get|set|forward|rewind|write|read|recv|reset|flush|empty|hexdump)\\w*", "borrows": "all"},
+
+  {"description": "new JSON objects", "match": "json_object_new_\\w+", "returns": "alloc", "borrows": "all"},
+  {"description": "JSON release", "match": "json_object_(free|put)", "frees": 0},
+  {"description": "vty_json() releases the object it prints", "match": "vty_json|vty_json_no_pretty|vty_json_empty", "frees": 1},
+  {"description": "scalar JSON setters", "match": "json_object_(string|int|double|boolean|boolean_true|boolean_false)_add\\w*|json_array_string_add\\w*", "borrows": "all"},
+  {"description": "adding a child keeps the child, not the parent", "match": "json_object_object_addv?|json_object_array_add", "borrows": [0]},
+  {"description": "JSON readers", "match": "json_object_(object_get_ex|object_length|array_length|to_json_string\\w*)", "borrows": [0]},
+
+  {"description": "AS path copies", "match": "aspath_(dup|empty_get)", "returns": "alloc", "borrows": "all"},
+  {"description": "aspath_free(aspath)", "match": "aspath_free", "frees": 0},
+
+  {"description": "printing keeps nothing", "match": "vty_out|vty_out_\\w+|zlog_ref|zlog|\\w*s?n?printfrr|csnprintfrr|v?as?n?printfrr|s?n?printf|fprintf", "borrows": "all"}
+]

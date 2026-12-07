@@ -35,6 +35,8 @@ nix run path:.#bgp-link-bandwidth     # interactive FRR and GoBGP microVMs
 | `analysis-standard` | quick, plus flawfinder, scan-build, gcc warnings and coccinelle. |
 | `analysis-deep` | standard, plus `gcc -fanalyzer` and semgrep (FRR rules). |
 | `analysis-<tool>` | One tool on its own: `clang-tidy`, `cppcheck`, `flawfinder`, `semgrep`, `coccinelle`, `clang-analyzer`, `gcc-warnings` or `gcc-analyzer`. |
+| `analysis-borrir` | [borrIR](https://github.com/fzakaria/borrir) LLVM-IR borrow checker (use after free, double free, leaks, stack escapes), with FRR's alloc/free pairs from `analysis/borrir/ownership.json`. Not in the aggregates. |
+| `analysis-borrir-lab` | The same over `frr-lab-src`; override that input to check another revision. |
 | `analysis-sanitizers` | ASan, LSan and UBSan build (FRR's `--enable-*-sanitizer`), running `make check`. |
 | `analysis-tsan` | TSan build (clang), running `make check`. |
 | `analysis-valgrind` | Unit tests under valgrind memcheck. |
@@ -162,6 +164,8 @@ nix/
     semgrep.nix           semgrep-rules.yaml (stream/length-handling rules) + fixtures
     coccinelle.nix        FRR's tools/coccinelle/*.cocci
     clang-analyzer.nix    scan-build with security/unix/taint checkers
+    borrir.nix            borrIR borrow checker: report + selftest
+    borrir/               driver, FRR ownership rules, selftest fixtures
     gcc.nix               gcc-warnings, gcc-analyzer
     sanitizers.nix        ASan+UBSan, TSan make-check runs
     valgrind.nix          memcheck make-check run

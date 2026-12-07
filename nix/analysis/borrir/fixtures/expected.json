@@ -1,0 +1,19 @@
+[
+  {"description": "XMALLOC, read after qfree", "function": "x_use_after_free", "expected": ["E0002"]},
+  {"description": "XMALLOC, qfree twice", "function": "x_double_free", "expected": ["E0002"]},
+  {"description": "XMALLOC leaks on the error return", "function": "x_leak", "expected": ["E0007"]},
+  {"description": "XFREE NULLs the pointer, a second XFREE is fine", "function": "x_safe", "expected": []},
+  {"description": "old pointer read after XREALLOC", "function": "x_realloc_old", "expected": ["E0002"]},
+  {"description": "XSTRDUP returning NULL owns nothing", "function": "x_strdup_null", "expected": []},
+  {"description": "XMALLOC stored into the caller's struct", "function": "x_handoff", "expected": []},
+  {"description": "XSTRDUP only passed to a variadic vty_out leaks", "function": "x_printed_leak", "expected": ["E0007"]},
+  {"description": "stream leaks on the error return", "function": "s_leak", "expected": ["E0007"]},
+  {"description": "stream pushed on a fifo", "function": "s_handoff", "expected": []},
+  {"description": "stream_putc after stream_free", "function": "s_use_after_free", "expected": ["E0002"]},
+  {"description": "JSON object released by vty_json", "function": "j_safe", "expected": []},
+  {"description": "JSON object leaks on the error return", "function": "j_leak", "expected": ["E0007"]},
+  {"description": "json_object_free after vty_json", "function": "j_free_after_vty", "expected": ["E0002"]},
+  {"description": "JSON child handed to its parent", "function": "j_child", "expected": []},
+  {"description": "JSON parent given a child, then dropped", "function": "j_parent_leak", "expected": ["E0007"]},
+  {"description": "address of a local returned", "function": "stack_escape", "expected": ["E0005"]}
+]
