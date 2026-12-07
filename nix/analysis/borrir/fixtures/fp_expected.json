@@ -1,0 +1,10 @@
+[
+  {"description": "const strings into a defined debug helper", "function": "fp_string", "expect": "fp"},
+  {"description": "helper itself is clean", "function": "dbg_name", "expect": "none"},
+  {"description": "correlated guard frees under the same condition", "function": "fp_correlated", "expect": "fp"},
+  {"description": "real leak stays in review", "function": "keep_leak", "expect": "keep"},
+  {"description": "OOM guard: nothing flagged", "function": "fp_oom", "expect": "none"},
+  {"description": "json handed to an opaque callback via a struct", "function": "fp_escape", "expect": "fp"},
+  {"description": "aggregate-field loop: nothing flagged", "function": "fp_aggregate", "expect": "none"},
+  {"description": "memmove overlap is defined", "function": "fp_memmove", "expect": "fp"}
+]
