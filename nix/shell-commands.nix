@@ -8,6 +8,7 @@
 #   frr-build       make -j$(nproc) (configures first if needed)
 #   frr-check       make check (unit tests)
 #   frr-compdb      bear -- make, for clangd / clang-tidy
+#   frr-format      clang-format the lines changed since a base (default master)
 #   frr-help        list commands and flake targets
 
 { ctx }:
@@ -63,6 +64,36 @@ let
     '';
   };
 
+  # clang-format only the lines changed since <base> (default master) -- the
+  # same scope frrbot reviews -- using the tree's .clang-format. Mirrors FRR's
+  # tools/git-reindent-branch.py. `frr-format --check` prints the diff without
+  # touching files (nonzero exit if anything is unformatted). clang-format is
+  # unpinned in FRR (tools/indent.py uses PATH); this ships the clang-tools
+  # from the flake's nixpkgs, which can differ from frrbot's -- treat its
+  # output as advisory, not authoritative.
+  frr-format = pkgs.writeShellApplication {
+    name = "frr-format";
+    runtimeInputs = [
+      pkgs.clang-tools
+      pkgs.git
+    ];
+    text = ''
+      top=$(git rev-parse --show-toplevel)
+      cd "$top"
+      check=0
+      if [ "''${1:-}" = "--check" ] || [ "''${1:-}" = "--diff" ]; then
+        check=1
+        shift
+      fi
+      base=''${1:-master}
+      if [ "$check" = 1 ]; then
+        git clang-format --style=file --diff --extensions c,h,cpp,cc "$base"
+      else
+        git clang-format --style=file --extensions c,h,cpp,cc "$base"
+      fi
+    '';
+  };
+
   frr-help = pkgs.writeShellApplication {
     name = "frr-help";
     text = ''
@@ -74,6 +105,7 @@ let
         frr-build [targets]    make -j$(nproc)
         frr-check              make check (unit tests)
         frr-compdb             bear -- make  -> compile_commands.json
+        frr-format [--check] [base]  clang-format changed lines (vs master)
 
       Flake targets:
         nix build .#frr                       daemons + vtysh (runs make check)
@@ -98,6 +130,7 @@ in
       frr-build
       frr-check
       frr-compdb
+      frr-format
       frr-help
       ;
   };
@@ -106,6 +139,7 @@ in
     frr-build
     frr-check
     frr-compdb
+    frr-format
     frr-help
   ];
 }
