@@ -42,11 +42,11 @@
     "frr-lab-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1793216116,
-        "narHash": "sha256-0KUZeb8GPAT3ZiZghgtr5tK+P/tMkHg5vzOJWogFj8g=",
+        "lastModified": 1796678891,
+        "narHash": "sha256-MT7t6chkfiflCWoKQNyrnxCFlVwGFtwSXxn6cR13KOc=",
         "owner": "FRRouting",
         "repo": "frr",
-        "rev": "b252ad867eaa67b0380e9dda5ec51fc09bc9f6d9",
+        "rev": "6cbbd54cc3d0db962e0a8a5453b57564aecd6edb",
         "type": "github"
       },
       "original": {
