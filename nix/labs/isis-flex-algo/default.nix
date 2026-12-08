@@ -2,16 +2,20 @@
 #
 # Three IS-IS routers in a triangle, all configured for Flex-Algo 128:
 #
-#   rt1  advertises a definition with priority 200 whose admin groups use
-#        bit positions 1022 and 1023, so its FAD sub-TLV is 264 bytes and
-#        cannot be encoded in a Router Capability TLV (8-bit length)
+#   rt1  advertises a definition with priority 200 and two affinities on
+#        low bit positions, which fits; the test then renumbers both
+#        affinity-maps to 1023 and 1022, so the FAD sub-TLV would be 264
+#        bytes and cannot be encoded in a Router Capability TLV (8-bit
+#        length)
 #   rt2  advertises a small definition with priority 100
 #   rt3  takes part in Flex-Algo 128 without advertising a definition
 #
-# rt1's definition never reaches the wire, so every router must elect
-# rt2's, and every router must still decode rt1's LSP and its Router
-# Capability. FRR without the fix for FRRouting/frr#24057 lets rt1 elect
-# its own unadvertised definition (and older code wraps the TLV length).
+# Before the renumber every router elects rt1's definition. Afterwards rt1
+# must leave its definition out of the advertisement, so every router elects
+# rt2's and still decodes rt1's LSP and its Router Capability. isisd refuses
+# such a definition when it is configured directly (FRRouting/frr#24057);
+# the renumber reaches isisd without that check, so this exercises the
+# encoder. FRR without the fix wraps the sub-TLV and TLV lengths.
 #
 # FRR comes from the `frr-lab-src` flake input, so the same lab runs
 # against any branch:
@@ -31,8 +35,8 @@ let
     rt1 = {
       priority = 200;
       affinities = [
-        "exclude-any hi1023"
-        "include-any hi1022"
+        "exclude-any a"
+        "include-any b"
       ];
     };
     rt2 = {
@@ -60,8 +64,8 @@ let
         package = frr;
         daemons.isisd = ''
           affinity-map red bit-position 0
-          affinity-map hi1022 bit-position 1022
-          affinity-map hi1023 bit-position 1023
+          affinity-map a bit-position 1
+          affinity-map b bit-position 2
           !
           interface lo
            ip router isis 1
@@ -112,7 +116,11 @@ microvmLib.mkLab {
   test = ./test.py;
   extra = {
     algorithm = 128;
-    oversized = "rt1";
+    renumbered = "rt1";
+    renumber = {
+      a = 1023;
+      b = 1022;
+    };
     elected = "rt2";
   };
 }

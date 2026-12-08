@@ -1,11 +1,14 @@
-"""IS-IS Flex-Algo: an unencodable definition must not win the election.
+"""IS-IS Flex-Algo: a definition made unencodable must not be advertised.
 
 Checks, each retried until it holds or times out:
 1. every router has an Up adjacency on each of its links;
 2. every router has every router's LSP and decodes its Router Capability;
-3. every router elects the same definition, the one from extra.elected,
-   because the oversized definition (extra.oversized) is never advertised;
-4. the oversized router logged that its definition is too large.
+3. every router elects the definition of extra.renumbered, which fits;
+4. extra.renumber changes affinity-map bit positions on that router, which
+   is accepted and makes its definition too large to encode;
+5. every router still decodes every Router Capability;
+6. every router elects the definition of extra.elected instead;
+7. the renumbered router logged that its definition is too large.
 """
 
 import re
@@ -52,8 +55,9 @@ def run(lab):
     topology = lab.topology
     names = sorted(topology)
     algorithm = lab.extra["algorithm"]
-    expected = topology[lab.extra["elected"]]["sysid"]
-    oversized = lab[lab.extra["oversized"]]
+    renumbered = lab[lab.extra["renumbered"]]
+    before = topology[lab.extra["renumbered"]]["sysid"]
+    after = topology[lab.extra["elected"]]["sysid"]
 
     for name in names:
         wait_for(lambda name=name: check_adjacencies(lab[name], topology[name]["links"]), timeout=180)
@@ -63,12 +67,27 @@ def run(lab):
         wait_for(lambda name=name: check_lsps(lab[name], names), timeout=120)
     print("LSPs: every router decodes every Router Capability", flush=True)
 
-    # Give LSP generation and the election time to settle before comparing.
-    wait_for(lambda: check_election(lab, names, algorithm, expected), timeout=60)
-    print(f"election: every router elects {expected}", flush=True)
+    wait_for(lambda: check_election(lab, names, algorithm, before), timeout=60)
+    print(f"election: every router elects {before}", flush=True)
 
-    journal = oversized.succeed("journalctl -b -u frr-isisd --no-pager")
+    commands = [
+        f"affinity-map {name} bit-position {bit}"
+        for name, bit in sorted(lab.extra["renumber"].items())
+    ]
+    output = renumbered.vtysh("configure terminal", *commands)
+    assert "%" not in output, f"{renumbered.name}: renumber refused:\n{output}"
+    print(f"{renumbered.name}: renumbered {', '.join(sorted(lab.extra['renumber']))}", flush=True)
+
+    # Give LSP generation and the election time to settle before comparing.
+    wait_for(lambda: check_election(lab, names, algorithm, after), timeout=60)
+    print(f"election: every router elects {after}", flush=True)
+
+    for name in names:
+        wait_for(lambda name=name: check_lsps(lab[name], names), timeout=60)
+    print("LSPs: every router still decodes every Router Capability", flush=True)
+
+    journal = renumbered.succeed("journalctl -b -u frr-isisd --no-pager")
     assert "too large to advertise" in journal, (
-        f"{oversized.name}: no warning about the oversized definition"
+        f"{renumbered.name}: no warning about the oversized definition"
     )
-    print(f"{oversized.name}: warned about its oversized definition", flush=True)
+    print(f"{renumbered.name}: warned about its oversized definition", flush=True)
