@@ -1851,12 +1851,16 @@ static void ospf_te_update_subnet(struct ls_ted *ted, struct ls_vertex *vertex, 
 	/* If found a Subnet, check if it is attached to this Vertex */
 	if (subnet) {
 		/* Re-attach the subnet to the vertex if necessary */
+		ls_pref = subnet->ls_pref;
 		if (subnet->vertex != vertex) {
 			subnet->vertex = vertex;
 			listnode_add_sort_nodup(vertex->prefixes, subnet);
+			/* The Prefix-SID belongs to the previous owner */
+			ls_pref->adv = vertex->node->adv;
+			UNSET_FLAG(ls_pref->flags, LS_PREF_SR);
+			memset(&ls_pref->sr, 0, sizeof(struct ls_sid));
 		}
 		/* Check if it is a simple refresh */
-		ls_pref = subnet->ls_pref;
 		if ((CHECK_FLAG(ls_pref->flags, LS_PREF_METRIC))
 		    && (ls_pref->metric == metric)) {
 			subnet->status = SYNC;
@@ -2863,6 +2867,24 @@ static int ospf_te_delete_ri(struct ls_ted *ted, struct ospf_lsa *lsa)
 }
 
 /**
+ * Check if the LSA comes from the advertising router and area that own the
+ * Link State Prefix. The TED has one Subnet per prefix, so an Extended Prefix
+ * LSA from another router or flooding scope must not change it.
+ *
+ * @param ls_pref	Link State Prefix
+ * @param lsa		OSPF Link State Advertisement
+ *
+ * @return		true if the LSA owns the prefix, false otherwise
+ */
+static bool ospf_te_ext_pref_owner(const struct ls_prefix *ls_pref, const struct ospf_lsa *lsa)
+{
+	in_addr_t area = lsa->area ? lsa->area->area_id.s_addr : INADDR_ANY;
+
+	return ls_pref->adv.id.ip.addr.s_addr == lsa->data->adv_router.s_addr &&
+	       ls_pref->adv.id.ip.area_id.s_addr == area;
+}
+
+/**
  * Parse Opaque Extended Prefix LSA (Type 7) TLVs and update the corresponding
  * Link State Subnet with these information (Segment Routing ID).
  *
@@ -2906,6 +2928,23 @@ static int ospf_te_parse_ext_pref(struct ls_ted *ted, struct ospf_lsa *lsa)
 	pref.prefixlen = ext->pref_length;
 	pref.u.prefix4 = ext->address;
 
+	/*
+	 * Check Extended Prefix TLV size against LSA size
+	 * as only one TLV is allowed per LSA
+	 */
+	len = TLV_BODY_SIZE(&ext->header);
+	size = lsa->size - (OSPF_LSA_HEADER_SIZE + TLV_HDR_SIZE);
+	if (len != size || len <= 0) {
+		ote_debug("  |- Wrong TLV size: %u instead of %u", (uint32_t)len, (uint32_t)size);
+		return -1;
+	}
+
+	/* Initialize TLV browsing */
+	if (len < TLV_HDR_SIZE + EXT_TLV_PREFIX_SIZE + EXT_SUBTLV_PREFIX_SID_SIZE) {
+		ote_debug("  |- Wrong TLV size for PREFIX_SID_SUBTLV: %u", (uint32_t)len);
+		return -1;
+	}
+
 	/* Get corresponding Subnet from Link State Data Base */
 	subnet = ls_find_subnet(ted, &pref);
 
@@ -2921,28 +2960,13 @@ static int ospf_te_parse_ext_pref(struct ls_ted *ted, struct ospf_lsa *lsa)
 			ls_prefix_del(ls_pref);
 			return -1;
 		}
+	} else if (!ospf_te_ext_pref_owner(subnet->ls_pref, lsa)) {
+		ote_debug("  |- Subnet %pFX belongs to another LSA, ignore", &pref);
+		return -1;
 	}
 
 	ote_debug("  |- Process Extended Prefix LSA %pI4 for subnet (%s:%u:%u)%pFX",
 		  &lsa->data->id, OSPF_DEBUG_VRF_ID(VRF_DEFAULT), &pref);
-
-	/*
-	 * Check Extended Prefix TLV size against LSA size
-	 * as only one TLV is allowed per LSA
-	 */
-	len = TLV_BODY_SIZE(&ext->header);
-	size = lsa->size - (OSPF_LSA_HEADER_SIZE + TLV_HDR_SIZE);
-	if (len != size || len <= 0) {
-		ote_debug("  |- Wrong TLV size: %u instead of %u",
-			  (uint32_t)len, (uint32_t)size);
-		return -1;
-	}
-
-	/* Initialize TLV browsing */
-	if (len < TLV_HDR_SIZE + EXT_TLV_PREFIX_SIZE + EXT_SUBTLV_PREFIX_SID_SIZE) {
-		ote_debug("  |- Wrong TLV size for PREFIX_SID_SUBTLV: %u", (uint32_t)len);
-		return -1;
-	}
 
 	ls_pref = subnet->ls_pref;
 	pref_sid = (struct ext_subtlv_prefix_sid *)((char *)(ext) + TLV_HDR_SIZE
@@ -3022,8 +3046,8 @@ static int ospf_te_delete_ext_pref(struct ls_ted *ted, struct ospf_lsa *lsa)
 	/* Get corresponding Subnet from Link State Data Base */
 	subnet = ls_find_subnet(ted, &pref);
 
-	/* Check if there is a corresponding subnet */
-	if (!subnet)
+	/* Check if there is a corresponding subnet that this LSA owns */
+	if (!subnet || !ospf_te_ext_pref_owner(subnet->ls_pref, lsa))
 		return -1;
 
 	ote_debug("  |- Delete SID %d to subnet (%s:%u:%u)%pFX", subnet->ls_pref->sr.sid,
@@ -3033,9 +3057,17 @@ static int ospf_te_delete_ext_pref(struct ls_ted *ted, struct ospf_lsa *lsa)
 	ls_pref = subnet->ls_pref;
 	UNSET_FLAG(ls_pref->flags, LS_PREF_SR);
 	memset(&ls_pref->sr, 0, sizeof(struct ls_sid));
-	subnet->status = UPDATE;
+
+	/* Remove a subnet that no Router LSA advertises, so it has no owner */
+	if (!CHECK_FLAG(ls_pref->flags, LS_PREF_METRIC)) {
+		subnet->status = DELETE;
+		ospf_te_export(LS_MSG_TYPE_PREFIX, subnet);
+		ls_subnet_del_all(ted, subnet);
+		return 0;
+	}
 
 	/* Subnet has been updated: export it */
+	subnet->status = UPDATE;
 	ospf_te_export(LS_MSG_TYPE_PREFIX, subnet);
 	subnet->status = SYNC;
 
