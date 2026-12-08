@@ -70,6 +70,7 @@ enum lsa_body {
 	BODY_RI_CAPS,	 /* RI: Router Informational Capabilities TLV (RFC 7770) */
 	BODY_RI_SR,	 /* RI: SR-Algorithm TLV, SPF */
 	BODY_EXT_PREFIX, /* Extended Prefix 10.1.0.0/24, Prefix-SID index 10 */
+	BODY_EXT_PREF11, /* same prefix, Prefix-SID index 11 */
 	BODY_EXT_LINK,	 /* Extended Link, p2p to 10.0.0.2, Adj-SID index 20 */
 	BODY_INTER_AS,	 /* TE Link 10.8.0.1, Remote AS 65001, no Remote ASBR ID */
 	BODY_HDR_ONLY,	 /* LSA header, no body */
@@ -199,7 +200,28 @@ static const struct tcase tcases[] = {
 	  CORNER,
 	  { EXT_PREFIX(AS, "10.0.0.1", NULL),
 	    DEL(AS, OPAQUE_TYPE_EXTENDED_PREFIX_LSA, BODY_EXT_PREFIX, "10.0.0.1", NULL) },
-	  { HANDLED, 1, 1, 0, "0.0.0.0", -1, -1 } },
+	  { HANDLED, 1, 0, 0, "0.0.0.0", -1, -1 } },
+	{ "area Ext-Prefix LSA sets the prefix SID after the AS-scope LSA is deleted",
+	  CORNER,
+	  { EXT_PREFIX(AS, "10.0.0.1", NULL),
+	    DEL(AS, OPAQUE_TYPE_EXTENDED_PREFIX_LSA, BODY_EXT_PREFIX, "10.0.0.1", NULL),
+	    UPD(AREA, OPAQUE_TYPE_EXTENDED_PREFIX_LSA, BODY_EXT_PREF11, "10.0.0.1", "0.0.0.1") },
+	  { HANDLED, 1, 1, 0, "0.0.0.0", 11, -1 } },
+	{ "AS-scope Ext-Prefix LSA does not replace the area prefix SID",
+	  CORNER,
+	  { EXT_PREFIX(AREA, "10.0.0.1", "0.0.0.1"),
+	    UPD(AS, OPAQUE_TYPE_EXTENDED_PREFIX_LSA, BODY_EXT_PREF11, "10.0.0.1", NULL) },
+	  { REJECTED, 1, 1, 0, "0.0.0.1", 10, -1 } },
+	{ "deleting an AS-scope Ext-Prefix LSA keeps the area prefix SID",
+	  CORNER,
+	  { EXT_PREFIX(AREA, "10.0.0.1", "0.0.0.1"),
+	    DEL(AS, OPAQUE_TYPE_EXTENDED_PREFIX_LSA, BODY_EXT_PREFIX, "10.0.0.1", NULL) },
+	  { REJECTED, 1, 1, 0, "0.0.0.1", 10, -1 } },
+	{ "deleting an Ext-Prefix LSA from another router keeps the prefix SID",
+	  CORNER,
+	  { EXT_PREFIX(AREA, "10.0.0.1", "0.0.0.1"),
+	    DEL(AREA, OPAQUE_TYPE_EXTENDED_PREFIX_LSA, BODY_EXT_PREFIX, "10.0.0.2", "0.0.0.1") },
+	  { REJECTED, 1, 1, 0, "0.0.0.1", 10, -1 } },
 	{ "deleting an AS-scope Ext-Link LSA keeps the area Adj-SID",
 	  CORNER,
 	  { EXT_LINK(AREA, "10.0.0.1", "0.0.0.1"),
@@ -250,6 +272,7 @@ static size_t build_body(uint8_t *buf, enum lsa_body body)
 		p[4] = SR_ALGORITHM_SPF;
 		return OSPF_LSA_HEADER_SIZE + 8;
 	case BODY_EXT_PREFIX:
+	case BODY_EXT_PREF11:
 		/* Extended Prefix TLV 10.1.0.0/24 + Prefix-SID sub-TLV, index 10 */
 		put16(p, EXT_TLV_PREFIX);
 		put16(p + 2, EXT_TLV_PREFIX_SIZE + TLV_HDR_SIZE + EXT_SUBTLV_PREFIX_SID_SIZE);
@@ -259,7 +282,7 @@ static size_t build_body(uint8_t *buf, enum lsa_body body)
 		p[9] = 1;
 		put16(p + 12, EXT_SUBTLV_PREFIX_SID);
 		put16(p + 14, EXT_SUBTLV_PREFIX_SID_SIZE);
-		p[23] = 10;
+		p[23] = body == BODY_EXT_PREFIX ? 10 : 11;
 		return OSPF_LSA_HEADER_SIZE + 24;
 	case BODY_EXT_LINK:
 		/* Extended Link TLV: p2p link to 10.0.0.2 over 10.9.0.1 + Adj-SID index 20 */
