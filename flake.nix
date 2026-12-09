@@ -144,6 +144,13 @@
           inherit microvmLib;
           frr = frrLab;
         };
+        # One topotest as root in a microVM; FRR and the test from frr-lab-src.
+        topotestIsisFadLab = import ./nix/labs/topotest {
+          inherit pkgs microvmLib;
+          frr = frrLab;
+          src = frr-lab-src;
+          topotest = "isis_flex_algo_fad_size";
+        };
       in
       {
         packages = {
@@ -207,6 +214,7 @@
           isisFlexAlgoLab.apps
           // ospfTeAsRiLab.apps
           // bgpRpkiLab.apps
+          // topotestIsisFadLab.apps
           // {
             bgp-link-bandwidth = {
               type = "app";

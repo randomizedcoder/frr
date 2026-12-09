@@ -127,6 +127,16 @@ positions 1022/1023) is never advertised and never elected: every router
 must decode every Router Capability and elect rt2's definition. Evidence
 goes under `~/.cache/frr-microvm/<lab>/`.
 
+`topotest-isis-flex-algo-fad-size` (one guest) runs the upstream topotest
+`isis_flex_algo_fad_size` as root, with FRR and the test both taken from
+`frr-lab-src`. The topotest to run is the `topotest` argument in
+`flake.nix`:
+
+```sh
+nix run path:.#test-topotest-isis-flex-algo-fad-size --override-input frr-lab-src \
+  'git+file:///home/das/Downloads/frr?ref=rework/isis-fad'
+```
+
 Each analysis output contains:
 
 - `report.*`, the raw tool output
@@ -154,6 +164,7 @@ nix/
   labs/bgp-link-bandwidth/ microVM guests, isolated paired runner, BGP assertions
   microvm/                mkLab: N-router microVM labs (guest, frr module, agent, runner)
   labs/isis-flex-algo/    3-router IS-IS Flex-Algo election lab (PR #24057)
+  labs/topotest/          one upstream topotest as root in a microVM
   analysis/
     default.nix           aggregator: mkCompileDbReport, mkSourceReport, mkAggregate
     roots.nix             analysed directories + generated-file regex
