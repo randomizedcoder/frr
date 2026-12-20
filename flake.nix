@@ -167,13 +167,17 @@
           inherit microvmLib;
           frr = frrLab;
         };
-        ospfTeAsRiLab = import ./nix/labs/ospf-te-as-ri {
-          inherit microvmLib;
-          frr = frrLab;
-        };
-        bgpRpkiLab = import ./nix/labs/bgp-rpki {
-          inherit microvmLib;
-          frr = frrLab;
+        # Labs that may not be committed yet. A git flake only sees tracked
+        # files, so a missing one is skipped instead of breaking evaluation.
+        newLabs = lib.filterAttrs (name: _: builtins.pathExists (./nix/labs + "/${name}")) {
+          ospf-te-as-ri = import ./nix/labs/ospf-te-as-ri {
+            inherit microvmLib;
+            frr = frrLab;
+          };
+          bgp-rpki = import ./nix/labs/bgp-rpki {
+            inherit microvmLib;
+            frr = frrLab;
+          };
         };
         # One topotest as root in a microVM; FRR and the test from frr-lab-src.
         topotestIsisFadLab = import ./nix/labs/topotest {
@@ -226,9 +230,8 @@
           frr-bench-base = frrBenchBase;
           frr-bench-cand = frrBenchCand;
           isis-flex-algo = isisFlexAlgoLab.runner;
-          ospf-te-as-ri = ospfTeAsRiLab.runner;
-          bgp-rpki = bgpRpkiLab.runner;
-        };
+        }
+        // lib.optionalAttrs (system == "x86_64-linux") (lib.mapAttrs (_: lab: lab.runner) newLabs);
 
         checks =
           checks
@@ -240,14 +243,12 @@
           // lib.optionalAttrs (system == "x86_64-linux") {
             bgp-link-bandwidth = bgpLab.check;
             isis-flex-algo = isisFlexAlgoLab.check;
-            ospf-te-as-ri = ospfTeAsRiLab.check;
-            bgp-rpki = bgpRpkiLab.check;
-          };
+          }
+          // lib.optionalAttrs (system == "x86_64-linux") (lib.mapAttrs (_: lab: lab.check) newLabs);
 
         apps = lib.optionalAttrs (system == "x86_64-linux") (
           isisFlexAlgoLab.apps
-          // ospfTeAsRiLab.apps
-          // bgpRpkiLab.apps
+          // lib.concatMapAttrs (_: lab: lab.apps) newLabs
           // topotestIsisFadLab.apps
           // {
             bgp-link-bandwidth = {
