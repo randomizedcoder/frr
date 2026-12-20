@@ -11,9 +11,8 @@ harness lives on `nix-flake`). Nothing is sent upstream: no PRs, issues,
 discussions or comments. Commits are local, and each push to the fork
 needs an explicit OK.
 
-*Update: commit `6a5e582fa2` (a separate review pass) has already fixed
-review items 1 and 2 in the design doc, plus three more errors (§2.1).
-§2.1 and Step 0 track what is still open.*
+*Update: `6a5e582fa2` fixed review items 1 and 2 plus three more errors;
+`cf530f66cd` (Step 0) fixed items 3-10. §2.1 tracks the status.*
 
 ---
 
@@ -68,7 +67,7 @@ review items 1 and 2 in the design doc, plus three more errors (§2.1).
 |---|---|
 | 1 (route-node lock is not atomic) | **Fixed** in the design doc |
 | 2 (hold vs yield) | **Fixed**. The hold is first-run only; both become adaptive targets, with defaults kept configurable |
-| 3-10 | **Open**, handled in Step 0 |
+| 3-10 | **Fixed** in `cf530f66cd` (Step 0) |
 | Extra: `struct rte` is 7 words / 56 B, not 9 / 72 | **Fixed** |
 | Extra: per-connection `rpkt_quanta` = 10 (`bgpd/bgp_io.h:12`, `bgpd/bgpd.c:4190`) bounds packets per connection in addition to the 100-packet event limit | **Fixed** |
 | Extra: BIRD also defers, through channel `in_table`/`out_table`, when import or export limits or BMP are set (`nest/rt-table.c:3189`) | **Fixed**. This is the fairest like-for-like BIRD configuration, so §5.3 adds a reference row for it |
@@ -368,7 +367,7 @@ Each test table below uses the same columns: **Tag**, **Description**,
   `.py` wrapper runs it, as `tests/bgpd/test_bgp_table.{c,py}` do.
 * **Python tables** use `pytest.mark.parametrize` with `ids=description`.
 
-### Step 0 — finish the design doc (`perf/doc`)
+### Step 0 — finish the design doc (`perf/doc`) — done in `cf530f66cd`
 
 * Fix §2 items 3-10.
 * Add an opt-in section and mark Phases 3-5 "after data".
@@ -693,19 +692,14 @@ How each test table runs:
 
 ---
 
-## 9. Open questions
+## 9. Decisions (2026-12-20)
 
-1. **Feeder for layer C:** use the raw replay speaker alone, or keep
-   sharpd as a second, FRR-native feeder? Replay is faster and fully
-   controlled; sharpd is what FRR's own `tests/topotests/route_scale`
-   uses.
-2. **Host noise:** the build host often runs at load ~100 on 24 cores. Is
-   a quieter machine, or a reserved CPU set, available for layer C runs?
-3. **BIRD 3:** include it as a reference DUT from the start, or add it
-   later?
-4. **Doc format:** keep the design doc as a repo-only `.md` (like
-   `ldpd-basic-test-setup.md`), or convert it to `.rst` and add it to the
-   `doc/developer` toctree?
-5. **Knob name and scope:** a per-instance knob (`bgp bestpath fast-path`)
-   or a global one (`bgp fast-path`)? A per-instance knob is easier to
-   test per VRF.
+Defaults taken when Step 0 closed; any can be revisited.
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | Feeder for layer C | `replay.py` only; a sharpd feeder is deferred |
+| 2 | Host noise | `--cpus` pinning plus the load guard; A/A noise must be < 5% before any layer C verdict counts |
+| 3 | BIRD 3 | Both BIRD 2 (2.20.0) and BIRD 3 (3.4.0) from nixpkgs as reference DUTs |
+| 4 | Doc format | Repo-only `.md` |
+| 5 | Knob scope | Per instance (`bgp bestpath fast-path`) |
