@@ -2,10 +2,23 @@
 
 *Status: high-level design. No detailed design, no code, no measurements yet.
 All file and line references are against FRR `nix-flake` @ `094d9a680d` and the
-BIRD checkout in `~/Downloads/bird` unless noted. Line numbers drift; the
-anchor is the function or struct name.*
+BIRD checkout in `~/Downloads/bird` (`v2.20.0-48`, i.e. BIRD 2) unless noted.
+Line numbers drift; the anchor is the function or struct name. The
+implementation plan, test design and benchmark harness are in
+`bgp-fast-route-processing-plan.md`.*
 
 ---
+
+## 1.0 Terminology
+
+| BIRD | FRR | Meaning |
+|---|---|---|
+| `net` | `bgp_dest` | One prefix in a table |
+| `rte` | `bgp_path_info` | One path to that prefix |
+| `rta` | `struct attr` | Interned attribute set |
+| channel | update subgroup | Export side towards a set of peers |
+| `bgp_bucket` | `bgp_advertise_attr` | Prefixes grouped by outbound attributes |
+| hostentry | `bnc` (`bgp_nexthop_cache`) | Tracked nexthop |
 
 ## 1. Why BIRD is fast
 
@@ -75,6 +88,10 @@ never touches the trie.
   the miss cases.
 
 ### 1.5 Single-threaded core = no locks, no atomics
+
+This section describes BIRD 2. BIRD 3 runs tables and protocols in several
+threads, so its locking and refcounting differ; it is a separate reference
+point in the benchmarks.
 
 Route processing, filters, table updates, and announcements to all protocols
 happen sequentially in one event loop. Refcounts are plain integers. There is
@@ -189,14 +206,22 @@ Packet path (multi-threaded, queue-hopping):
    AS-path/loop checks, route-map application, attr re-intern, path
    replacement, and finally `bgp_process()` — but *not* best-path selection.
 4. `bgp_process()` / `bgp_process_internal()` (`bgpd/bgp_route.c:5490`)
-   **defers**: it moves the path to the head of the dest's list, and queues
+   **defers**: it moves the changed path to the head of the dest's list,
+   flags it `BGP_PATH_UNSORTED` (`bgpd/bgp_route.c:5504`), and queues
    the dest on a per-instance meta-queue (`struct meta_queue` —
    `bgpd/bgp_route.h:671`), serviced by a work queue
    (`bgp_process_queue_init()` — `bgpd/bgp_route.c:5472`, note the 50 ms hold
    and 50 ms yield) via `meta_queue_process()` (`bgpd/bgp_route.c:5254`).
 5. `bgp_process_main_one()` (`bgpd/bgp_route.c:4409`) runs
-   `bgp_best_selection()` (`bgpd/bgp_route.c:3584`) — a full scan of the
-   per-prefix path list — then `subgroup_process_announce_selected()`
+   `bgp_best_selection()` (`bgpd/bgp_route.c:3584`). This is already
+   incremental: since `f3575f61c7` (2024) each dest keeps its paths sorted,
+   and selection only insertion-sorts the `BGP_PATH_UNSORTED` paths back
+   into the list (`bgpd/bgp_route.c:3699-3940`), so the head is the best
+   path. Three passes are still O(paths) per dest: the deterministic-MED
+   pre-pass (`:3618`, on by default in the datacenter profile,
+   `bgpd/bgp_vty.c:100`), the multipath pass (`:3999`) and the walk to the
+   tail that re-inserts holddown paths (`:3962`). Then
+   `subgroup_process_announce_selected()`
    (`bgpd/bgp_route.c:4055`), zebra advertisement via a third queue
    (`bgp_handle_route_announcements_to_zebra()` — `bgpd/bgp_zebra.c:1887`,
    1000 routes per batch), and update-group packet generation.
@@ -211,8 +236,18 @@ LS-attr...). A recent optimization — `attr_intern_reuse`
 (`bgpd/bgp_route.c:8762` sets the anchor; the fast path in
 `bgpd/bgp_attr.c:1663`) — memoizes intern results for repeated identical
 attrs within one packet, which is the same trick as BIRD's `s->cached_rta`
-(`proto/bgp/packets.c:1604`), and it shows FRR is already being pushed in
-this direction.
+(`proto/bgp/packets.c:1604`).
+
+Intern-once is therefore already partly done: on a reuse hit
+`bgp_attr_intern()` skips the `attrhash` lookup (`bgpd/bgp_attr.c:1505-1670`).
+What every prefix still pays in `bgp_update()` and `bgp_attr_intern()`:
+
+* a copy of the parsed attr into a local `new_attr`, plus the inbound
+  route-map on it when one is configured;
+* the `refcnt++` chain over the sub-objects;
+* one full `attrhash_cmp()` to confirm the reuse hit
+  (`bgpd/bgp_route.c:6560` sets the anchor), and a second one against the
+  existing path on an implicit withdraw.
 
 ### 2.4 Export
 
@@ -238,8 +273,9 @@ allocation in the marshalling code, bounded by the 1000-route batch above.
 ### 2.6 Net assessment
 
 Per received prefix, FRR does (compared to BIRD): two extra queue hops with
-scheduling latency (per-dest, per-instance), a full best-path re-scan per
-processed dest, refcounted trie nodes touched twice per hop, generic
+scheduling latency (per-dest, per-instance), an incremental best-path sort
+plus the O(paths) dmed, multipath and holddown passes per processed dest,
+refcounted trie nodes touched twice per hop, generic
 hash/rbtree compares, 10+ sub-object intern calls, stream copies, and IPC
 serialization. BIRD does: hash lookup, list splice, two refcount increments,
 one announce to buckets. That is the gap — a constant factor per prefix,
@@ -252,14 +288,29 @@ amplified over millions of prefixes.
 Goal: ingest/turn routes at ≥ 1M UPDATEs/sec and > 5M-route RIBs on commodity
 server CPUs, converging Adj-RIB-In → Loc-RIB → Adj-RIB-Out → kernel faster
 than BIRD, while preserving FRR feature semantics (route-maps, update groups,
-add-path, damping, VRFs). Phases are independently landable.
+add-path, damping, VRFs). Phases are independently landable. Each phase's
+gate is a row in the Layer C table of the plan doc (§5.3 there); no phase
+lands on argument alone.
+
+### Rollout
+
+| Change class | Examples | Policy |
+|---|---|---|
+| Pure speed-up, identical output | per-AFI inline hash compare, slab/mempool, tighter intern reuse | **Unconditional**; equivalence tests prove nothing changed |
+| Changes timing or ordering | inline best-path, hold-time change | **Opt-in**: one per-instance knob (`bgp bestpath fast-path`), default off, with fast/deferred counters in `show bgp ... statistics` |
+| Protocol between daemons | ZAPI route batching | **Negotiated** bgpd↔zebra capability, no user knob |
+
+The knob becomes the default only after a release cycle with no Layer C
+regressions.
 
 ### Phase 0 — Make the existing fast path measurable
 
 * Benchmarks first (they will also validate later phases): adj-rib-in
   ingest rate, dests/sec through the process queue, end-to-end convergence
-  time, peak RSS, cache-miss counters via `perf`. The existing
-  `result-b*`/`result-borrir-*` runs and nix labs are the starting point.
+  time, peak RSS, cache-miss counters via `perf`. No BGP scale numbers
+  exist yet for either FRR or BIRD (the `result-b*` links in the tree are
+  fuzzer and borrIR builds, not benchmarks). The Nix harness in the plan
+  doc (§4 there) produces them.
 * Rework the process queue timing (`bgpd/bgp_route.c:5483-5485`): the 50 ms
   *first-run* hold exists to keep CLI/timer fairness when the queue wakes;
   the 50 ms yield bounds the main-loop slice. Make both adaptive (yield only
@@ -278,31 +329,46 @@ add-path, damping, VRFs). Phases are independently landable.
    `struct attr`, `bgp_path_info_extra`, temporary lists in `bgp_update()`
    to a per-event-loop linpool flushed per packet batch (the
    `attr_intern_reuse` anchor already gives one home for such a pool).
-3. **Intern once per packet**: extend `attr_intern_reuse` so that the
-   common case (same attr, many prefixes in one UPDATE) does zero hash
-   lookups and zero sub-object interning for every prefix after the first —
-   pure pointer reuse with refcount bumps (mirror of BIRD's
-   `s->cached_rta` / `rta_clone()` pair at `proto/bgp/packets.c:1621-1640`).
+3. **Intern once per packet**: `attr_intern_reuse` already removes the
+   hash lookup (§2.3). Extend it so that, when the peer has no inbound
+   route-map, no soft-reconfiguration rewrite and no per-prefix change,
+   every prefix after the first skips the `new_attr` copy, the sub-object
+   refcount chain and the confirming `attrhash_cmp()` — one refcount bump
+   on the interned attr (mirror of BIRD's `s->cached_rta` / `rta_clone()`
+   pair at `proto/bgp/packets.c:1621-1640`).
 
-### Phase 2 — Synchronous best-path fast path (the big win)
+### Phase 2 — Synchronous best-path fast path (opt-in)
 
 Introduce an *inline* update path that runs, within the packet-processing
-event, the full sequence: insert path → best-path → announce-queue, and only
-falls back to the meta-queue/work-queue when:
+event, the full sequence: insert path → best-path → announce-queue. It is
+used **only in steady state**: the meta-queue is empty and the dest has a
+single pending change. Everything else keeps today's deferral:
 
-* the event loop has exceeded its time slice (batch/coalescing mode), or
-* policy features that need deferral are configured (damping, update-delay,
-  SELECT_DEFER, EOIU semantics).
+* during an initial table load or any burst. The deferral is what
+  coalesces N peers' paths for one dest into one selection and one
+  outbound UPDATE; running inline there would select N times and could
+  flap the outbound best path, sending *more* UPDATEs
+  (`bgp_process_internal()` `bgpd/bgp_route.c:5490`, `meta_queue_process()`
+  `:5254`);
+* when the event loop has exceeded its time slice;
+* when policy features that need deferral are configured (damping,
+  update-delay, SELECT_DEFER, EOIU semantics), or deterministic-MED
+  without always-compare-med, or multipath (see 1).
 
 Key pieces:
 
-1. **Incremental best-path selection** in `bgp_best_selection()`: implement
-   BIRD's four cases (new-better-than-head → O(1) promote; old-head-removed
-   → scan-and-elect; non-best insert; non-best delete → no-op) on the
-   existing `struct bgp_path_info` list, using `bgp_path_info_cmp()` as the
-   comparator. Full re-scan only when the incremental cases cannot decide
-   (multipath changes, IGP metric changes, `bgp_bestpath_compare_two_...`
-   requirements, e.g. deterministic MED ordering).
+1. **Trim the remaining O(paths) passes** in `bgp_best_selection()`
+   (`bgpd/bgp_route.c:3584`). Incremental selection already exists
+   (§2.2): the list is kept sorted and only `BGP_PATH_UNSORTED` paths are
+   re-inserted. What is left, only if profiling shows it matters: the
+   deterministic-MED pre-pass (`:3618`), the multipath pass (`:3999`) and
+   the holddown tail walk (`:3962`, e.g. by keeping a tail pointer).
+   BIRD's four-case shortcut is **not** safe in general: MED comparison is
+   not transitive, so a winner chosen incrementally can depend on arrival
+   order. BIRD itself falls back to a full recalculation for deterministic
+   MED (`bgp_rte_recalculate()`, `proto/bgp/attrs.c:2421`). Any shortcut
+   here is limited to `always-compare-med` (or a single neighbour AS) and
+   no multipath, and falls back to the sorted re-insert otherwise.
 2. **In-place announce**: with the new best path already selected, call the
    subgroup announcement and zebra-queue steps directly (both are already
    queue-bounded downstream), instead of bouncing through the
@@ -316,6 +382,13 @@ This removes the two scheduling hops (and their latency and memory traffic)
 for the overwhelmingly common steady-state case, which is exactly the workload
 where BIRD wins today. The work queue remains for backpressure — BIRD has
 nothing comparable, and keeping it is a *feature* for overload conditions.
+
+### Phases 3-5 — after data
+
+*Phases 3-5 are sketches. Each one needs a short design note in the plan
+doc, justified by profiling data (Step 3 there), before any code. They are
+large changes to update-groups, I/O and ZAPI, and nothing measured yet
+says they are where the time goes.*
 
 ### Phase 3 — Export packing that goes beyond BIRD's buckets
 
@@ -340,13 +413,18 @@ nothing comparable, and keeping it is a *feature* for overload conditions.
 1. **Single-buffer receive**: replace the ring-buffer → stream copy pipeline
    in `bgpd/bgp_io.c` with length-delimited scanning over one large receive
    buffer per connection (io_uring-friendly), parse UPDATE headers in place,
-   and hand the main loop *offsets*, not copies.
-2. **Batch ZAPI route messages**: add a route-delta batch message to
-   `zclient` (N routes per message, similar in spirit to what
-   `bgp_handle_route_announcements_to_zebra()` already bounds at 1000) and
-   marshal it directly from a per-event-loop arena, so the common case of
-   "10k prefixes changed, 3 distinct nexthops" is three labels of work in
-   zebra, not 10k messages.
+   and hand the main loop *offsets*, not copies. This also removes the
+   handoff locks between the I/O pthread and the main thread:
+   `bm->peer_connection_mtx` (`bgpd/bgp_io.c:111`) and `connection->io_mtx`
+   (`bgpd/bgpd.h:1552`).
+2. **ZAPI cost — measure first**: zebra already batches route updates into
+   its dataplane, and bgpd already bounds announcements at 1000 per run
+   (`bgp_handle_route_announcements_to_zebra()`,
+   `bgpd/bgp_zebra.c:1860-1887`). The case "10k prefixes changed, 3
+   distinct nexthops" is mostly a nexthop-group problem, not a framing one:
+   bgpd already has L3 NHG code (`bgpd/bgp_nhg.c`, used for EVPN today).
+   Extending BGP NHGs to unicast is the first candidate; a route-delta
+   batch message in `zclient` only if profiling shows the per-message cost.
 3. **Async (optional) zebra serialization**: overlap ZAPI marshalling with
    the next event-loop slice using the existing pthread infra — something
    BIRD's single thread fundamentally cannot do. This is where FRR can pass
@@ -366,7 +444,8 @@ nothing comparable, and keeping it is a *feature* for overload conditions.
 
 * RCU readers (e.g. zebra-facing snapshots, BMP, vtysh `show`) must keep
   working; the single-writer main thread remains the sole mutator, which the
-  current code already assumes.
+  current code already assumes. See `doc/developer/bgpd.rst` and
+  `doc/developer/rcu.rst`.
 * All current policy features must have deterministic answers on whether they
   force the slow path (`bgp_damp_info`, update-delay, GR/LLGR deferral,
   SELECT_DEFER, EOIU markers) — the fast path must be *strictly* a
@@ -382,12 +461,12 @@ nothing comparable, and keeping it is a *feature* for overload conditions.
 | Axis | BIRD | FRR (proposed) |
 | --- | --- | --- |
 | Exact-match lookup | per-type inline hash | per-AFI inline hash (same) |
-| Best path | 4-case incremental (`bgp_rte_recalculate()` fallback for deterministic MED — `proto/bgp/attrs.c:2421`) | 4-case incremental (same) + ordered full-rescan fallback for multipath/deterministic-MED corner cases |
+| Best path | 4-case incremental (`bgp_rte_recalculate()` fallback for deterministic MED — `proto/bgp/attrs.c:2421`) | sorted list with incremental re-insert (already in FRR since `f3575f61c7`); trim the remaining dmed/multipath/holddown passes |
 | Attr handling | one intern per packet | one intern per packet + process-wide encoded-blob cache (fewer encodes than BIRD per TX) |
 | Export grouping | per-channel buckets | update groups: same attr packing, *across peers* — fewer encodes still |
 | Overload behavior | none (single loop) | work-queue coalescing + batch mode (feature) |
-| Kernel sync | in-process krt | batched ZAPI + overlapped serialization (parallelism BIRD cannot do) |
-| Threading | 1 core | main + I/O + serialization pipelines |
+| Kernel sync | in-process krt | ZAPI with BGP nexthop groups (measure first) + overlapped serialization |
+| Threading | 1 core (BIRD 2; BIRD 3 is multi-threaded) | main + I/O + serialization pipelines |
 
 The single-writer data plane gives the same cache and lock behavior as BIRD's
 event loop; the multi-threaded I/O and serialization edges are where FRR's
@@ -406,6 +485,6 @@ architecture — today a tax — becomes a dividend.
    (join/leave events in `bgpd/bgp_updgrp.c:1920`).
 4. ZAPI batch message design (schema versioning, zebra-side application
    rate, interaction with `zebra_announce_early_head` priority).
-5. Migration/rollout: feature-flag (`bgp fast-path` knob) or unconditional
-   after topotest coverage; which topotests encode the relevant burst
-   behavior (`result-b*` runs suggest the lab already exists).
+5. Which topotests encode the relevant burst behaviour, so the fast-path
+   knob can be forced on across them (rollout itself is decided in §3
+   "Rollout").
