@@ -7,7 +7,10 @@
 #   pkgs, lib          the flake's per-system inputs, passed through
 #   packages           dependency / tool sets (nix/packages.nix)
 #   version            parsed from AC_INIT in configure.ac
-#   configureFlags     the shared ./configure flag list (mirrors FRR CI)
+#   configureFlags     the shared ./configure flag list (mirrors FRR CI);
+#                      the same as configureFlagsFor "dev"
+#   profiles           build profiles: dev (-O0 -g3) and bench (-O2 -g)
+#   configureFlagsFor  profile -> configure flag list
 #   configureFrr       shell snippet: bootstrap + configure with extra flags
 #   scrubStore         sed program stripping /nix/store/<hash>-<name>/
 #   mkAnalysisDrv      base derivation for the autotools analysis builds
@@ -36,8 +39,7 @@ let
   # Feature set used by every build. Mirrors the configure line FRR's CI
   # uses (docker/ubuntu-ci/Dockerfile) minus grpc/gcov, plus the nixpkgs
   # frr path/ownership flags. Daemons are all on by default.
-  configureFlags = [
-    "--enable-dev-build"
+  commonFlags = [
     "--enable-sharpd"
     "--enable-rpki"
     "--enable-snmp"
@@ -56,6 +58,26 @@ let
     "--sysconfdir=/etc/frr"
     "NETSNMP_CONFIG=${lib.getDev pkgs.net-snmp}/bin/net-snmp-config"
   ];
+
+  # dev: FRR's developer build, -O0 -g3 (configure.ac). bench: FRR's
+  # default -O2 -g, which keeps -fno-omit-frame-pointer for perf.
+  # (--enable-usdt does not build at 6cbbd54cc3: bgp_fsm.c passes five
+  # arguments to frrtrace(2, ...).)
+  profiles = {
+    dev = [ "--enable-dev-build" ];
+    bench = [ ];
+  };
+
+  unknownProfileMessage =
+    profile:
+    "unknown FRR build profile '${profile}'; allowed: ${lib.concatStringsSep ", " (lib.attrNames profiles)}";
+
+  configureFlagsFor =
+    profile:
+    assert lib.assertMsg (profiles ? ${profile}) (unknownProfileMessage profile);
+    if profile == "dev" then profiles.dev ++ commonFlags else commonFlags ++ profiles.${profile};
+
+  configureFlags = configureFlagsFor "dev";
 
   # Bootstrap + configure in the current directory. `extra` is a list of
   # additional configure arguments (e.g. sanitizer switches, CC=clang).
@@ -98,7 +120,10 @@ in
     lib
     packages
     version
+    profiles
     configureFlags
+    configureFlagsFor
+    unknownProfileMessage
     configureFrr
     scrubStore
     mkAnalysisDrv

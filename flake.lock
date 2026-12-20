@@ -39,6 +39,40 @@
         "type": "github"
       }
     },
+    "frr-bench-base": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796678891,
+        "narHash": "sha256-MT7t6chkfiflCWoKQNyrnxCFlVwGFtwSXxn6cR13KOc=",
+        "owner": "FRRouting",
+        "repo": "frr",
+        "rev": "6cbbd54cc3d0db962e0a8a5453b57564aecd6edb",
+        "type": "github"
+      },
+      "original": {
+        "owner": "FRRouting",
+        "repo": "frr",
+        "rev": "6cbbd54cc3d0db962e0a8a5453b57564aecd6edb",
+        "type": "github"
+      }
+    },
+    "frr-bench-cand": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796678891,
+        "narHash": "sha256-MT7t6chkfiflCWoKQNyrnxCFlVwGFtwSXxn6cR13KOc=",
+        "owner": "FRRouting",
+        "repo": "frr",
+        "rev": "6cbbd54cc3d0db962e0a8a5453b57564aecd6edb",
+        "type": "github"
+      },
+      "original": {
+        "owner": "FRRouting",
+        "repo": "frr",
+        "rev": "6cbbd54cc3d0db962e0a8a5453b57564aecd6edb",
+        "type": "github"
+      }
+    },
     "frr-lab-src": {
       "flake": false,
       "locked": {
@@ -113,6 +147,8 @@
       "inputs": {
         "borrir": "borrir",
         "flake-utils": "flake-utils",
+        "frr-bench-base": "frr-bench-base",
+        "frr-bench-cand": "frr-bench-cand",
         "frr-lab-src": "frr-lab-src",
         "microvm": "microvm",
         "nixpkgs": "nixpkgs",

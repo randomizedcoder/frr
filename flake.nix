@@ -35,6 +35,18 @@
       url = "github:FRRouting/frr";
       flake = false;
     };
+    # BGP benchmark sides (nix/bench): base is pinned upstream, cand is the
+    # change under test. Both default to the frr-lab-src revision; point
+    # cand at a branch with
+    #   --override-input frr-bench-cand 'git+file:///path/to/frr?ref=perf/x'
+    frr-bench-base = {
+      url = "github:FRRouting/frr/6cbbd54cc3d0db962e0a8a5453b57564aecd6edb";
+      flake = false;
+    };
+    frr-bench-cand = {
+      url = "github:FRRouting/frr/6cbbd54cc3d0db962e0a8a5453b57564aecd6edb";
+      flake = false;
+    };
     # semgrep from nixos-unstable currently fails to build (patchelf on
     # semgrep-core); take it from the stable channel until that is fixed.
     nixpkgs-semgrep.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -55,6 +67,8 @@
       nixpkgs-semgrep,
       microvm,
       frr-lab-src,
+      frr-bench-base,
+      frr-bench-cand,
       borrir,
     }:
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (
@@ -104,6 +118,8 @@
           src = self;
         };
 
+        bench = import ./nix/bench { inherit pkgs lib ctx; };
+
         bgpLab = import ./nix/labs/bgp-link-bandwidth {
           inherit
             ctx
@@ -132,6 +148,21 @@
           doCheck = false;
           pnameSuffix = "-lab";
         };
+        # Release-style builds (-O2 -g, USDT) of the two benchmark sides.
+        mkBenchFrr =
+          side: benchSrc:
+          import ./nix/derivation.nix {
+            ctx = import ./nix/lib.nix {
+              inherit pkgs lib;
+              src = benchSrc;
+            };
+            src = benchSrc;
+            profile = "bench";
+            doCheck = false;
+            pnameSuffix = "-bench-${side}";
+          };
+        frrBenchBase = mkBenchFrr "base" frr-bench-base;
+        frrBenchCand = mkBenchFrr "cand" frr-bench-cand;
         isisFlexAlgoLab = import ./nix/labs/isis-flex-algo {
           inherit microvmLib;
           frr = frrLab;
@@ -192,6 +223,8 @@
         // lib.optionalAttrs (system == "x86_64-linux") {
           bgp-link-bandwidth = bgpLab.runner;
           frr-lab = frrLab;
+          frr-bench-base = frrBenchBase;
+          frr-bench-cand = frrBenchCand;
           isis-flex-algo = isisFlexAlgoLab.runner;
           ospf-te-as-ri = ospfTeAsRiLab.runner;
           bgp-rpki = bgpRpkiLab.runner;
@@ -202,6 +235,7 @@
           // {
             inherit frr;
             inherit (analysis) fuzz-replay triage-tests borrir-selftest;
+            bench-unit = bench.unit;
           }
           // lib.optionalAttrs (system == "x86_64-linux") {
             bgp-link-bandwidth = bgpLab.check;
