@@ -10,6 +10,10 @@ sockets live. The test module (lab_test.py next to this file) provides:
 
 Evidence lands in --output (default ~/.cache/frr-microvm/<lab>/<time>):
 serial logs, every agent command with its result, captures, summary.txt.
+
+For benchmarks, --cpus pins every QEMU to a host CPU list (taskset) and
+--load-guard refuses to start (exit 3) when the host load is above
+nproc/2, unless --force is given.
 """
 
 import argparse
@@ -24,6 +28,7 @@ import tempfile
 import time
 import uuid
 
+import hostguard
 import lab_test
 
 # Collected from every FRR guest in addition to the test's CAPTURE.
@@ -179,9 +184,28 @@ def main():
     parser.add_argument("--accel", choices=["auto", "kvm", "tcg"], default="auto")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--timeout", type=int, default=900)
+    parser.add_argument("--cpus", help="pin every guest to these host CPUs, e.g. 0-7")
+    parser.add_argument("--load-guard", action="store_true", help="refuse to run on a busy host")
+    parser.add_argument("--force", action="store_true", help="run despite --load-guard")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    load1, nproc = hostguard.host_state()
+    cpus = None
+    if args.cpus:
+        try:
+            cpus = hostguard.parse_cpus(args.cpus, nproc)
+        except hostguard.GuardError as error:
+            parser.error(str(error))
+    if args.load_guard:
+        ok, reason = hostguard.check_load(load1, nproc, args.force)
+        if not ok:
+            print(f"refusing to run: {reason}", flush=True)
+            return 3
+    host = (
+        f"host: load1={load1:.2f} nproc={nproc} cpus={args.cpus or 'any'} "
+        f"forced={'true' if args.force and args.load_guard else 'false'}\n"
+    )
     acceleration = args.accel
     if acceleration == "auto":
         acceleration = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
@@ -217,8 +241,11 @@ def main():
                 key: value for key, value in os.environ.items() if not key.startswith("QEMU_")
             }
             environment["QEMU_OPTS"] = f"-machine accel={acceleration}"
+            command = [executable]
+            if cpus is not None:
+                command = ["taskset", "-c", ",".join(map(str, cpus)), executable]
             process = subprocess.Popen(
-                [executable], cwd=work, env=environment, stdin=subprocess.DEVNULL,
+                command, cwd=work, env=environment, stdin=subprocess.DEVNULL,
                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
             )
             guests[name] = Guest(name, process, work, output)
@@ -230,9 +257,9 @@ def main():
             signal.alarm(0)
             interact(guests)
         status = 0
-        (output / "summary.txt").write_text(f"PASS: {manifest['name']}\n")
+        (output / "summary.txt").write_text(f"PASS: {manifest['name']}\n" + host)
     except (Exception, KeyboardInterrupt) as error:
-        (output / "summary.txt").write_text(f"FAIL: {manifest['name']}: {error}\n")
+        (output / "summary.txt").write_text(f"FAIL: {manifest['name']}: {error}\n" + host)
         print(f"FAIL: {error}", flush=True)
         if args.interactive and guests and not isinstance(error, KeyboardInterrupt):
             signal.alarm(0)

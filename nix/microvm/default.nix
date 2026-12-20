@@ -20,6 +20,9 @@
 #     extra = { ... };           # passed to the test as lab.extra
 #   };
 #   lab.runner  # bin/<name> (interactive) and bin/test-<name>
+#
+# mem and vcpu size every guest; nodeSizes.<node> = { mem; vcpu; }
+# overrides either for one node.
 #   lab.check   # sandboxed run, requiredSystemFeatures = [ "kvm" ]
 #
 # Node i (1-based, nodes sorted by name) gets loopback 10.0.0.i/32. Link j
@@ -43,6 +46,8 @@ let
       extra ? { },
       mem ? 768,
       vcpu ? 2,
+      # Per-node overrides, e.g. nodeSizes.dut = { mem = 6144; vcpu = 4; }.
+      nodeSizes ? { },
     }:
     let
       names = lib.sort lib.lessThan (lib.attrNames nodes);
@@ -109,9 +114,9 @@ let
                 lib
                 pkgs
                 node
-                mem
-                vcpu
                 ;
+              mem = nodeSizes.${node}.mem or mem;
+              vcpu = nodeSizes.${node}.vcpu or vcpu;
               index = indexOf node;
               ends = endsOf node;
             })
@@ -134,10 +139,13 @@ let
           ''
             mkdir -p $out/bin $out/lib
             cp ${./runner.py} $out/lib/runner.py
+            cp ${./hostguard.py} $out/lib/hostguard.py
             cp ${test} $out/lib/lab_test.py
             makeWrapper ${pkgs.python3}/bin/python3 $out/bin/${name} \
+              --prefix PATH : ${pkgs.util-linux}/bin \
               --add-flags "$out/lib/runner.py --manifest ${manifest} --interactive"
             makeWrapper ${pkgs.python3}/bin/python3 $out/bin/test-${name} \
+              --prefix PATH : ${pkgs.util-linux}/bin \
               --add-flags "$out/lib/runner.py --manifest ${manifest}"
           '';
     in
