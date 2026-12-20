@@ -1,4 +1,4 @@
-# BGP Route Processing Performance: BIRD vs FRR, and a Design to Beat Them Both
+# BGP Route Processing Performance: BIRD vs FRR, and a Design to Beat BIRD
 
 *Status: high-level design. No detailed design, no code, no measurements yet.
 All file and line references are against FRR `nix-flake` @ `094d9a680d` and the
@@ -37,8 +37,8 @@ never touches the trie.
 ### 1.2 Flat, tiny per-prefix records with best-first ordering
 
 * Each prefix owns one `struct network` (`nest/route.h:228`) that holds a
-  singly-linked list of `struct rte` (`nest/route.h:261`) — 9 machine words,
-  ~72 bytes: `next, net, src, sender, attrs, id, flags, pflags, lastmod`.
+  singly-linked list of `struct rte` (`nest/route.h:261`) — 7 machine words,
+  56 bytes: `next, net, src, sender, attrs, id+flags+pflags, lastmod`.
 * The **best route is always at the head** of the list. Best-path maintenance
   is `rte_recalculate()` — `nest/rt-table.c:1306` — which implements four
   cheap cases instead of a full re-scan:
@@ -69,8 +69,10 @@ never touches the trie.
 * Table updates run in `rte_update_pool`, flushed when the (recursive)
   update nesting count hits zero — `nest/rt-table.c:1612`.
 * `bgp_rx_update()` — `proto/bgp/packets.c:3302` — frames the parse arena with
-  `lp_save()/lp_restore()` and uses `setjmp` for error handling. The happy
-  path performs **zero `malloc`/`free`**.
+  `lp_save()/lp_restore()` and uses `setjmp` for error handling. In steady
+  state (attr-cache hit, prefix already present) the per-prefix happy path
+  performs **no heap allocation at all** — slab/linpool bump allocation covers
+  the miss cases.
 
 ### 1.5 Single-threaded core = no locks, no atomics
 
@@ -92,10 +94,19 @@ the same process too — see §1.8.)
 3. looks up/creates the `net` (`net_get()`),
 4. `rte_recalculate()` — insert + best-path + announce.
 
-No queues, no wake-ups, no deferred second pass: the announcement to
-subscribed channels happens inside the same call via `rte_announce()`
+No queues, no wake-ups, no deferred second pass (in the default
+configuration — see the caveat below): the announcement to subscribed
+channels happens inside the same call via `rte_announce()`
 (`nest/rt-table.c:1143`), which notifies only channels whose best route
 actually changed (`RA_OPTIMAL` mode — `nest/route.h:288`).
+
+*Caveat:* BIRD can defer too. When a channel is configured with import
+limits or BMP pre-policy capture, `rte_update3()` short-circuits into the
+channel's internal `in_table` via `rte_update_in()` (`nest/rt-table.c:3189`)
+and re-imports asynchronously; export limits similarly maintain a per-channel
+`out_table` (an Adj-RIB-Out of un-serialized rtes). This costs BIRD its fast
+path — and is the configuration most comparable to FRR's always-on model of
+Adj-RIB-In bookkeeping in `bgp_update()`.
 
 ### 1.7 Export: attribute-keyed buckets + free packing
 
@@ -143,8 +154,10 @@ and heavier per-object bookkeeping.
   already added, mirroring BIRD's insight). But the hash uses generic key/cmp
   function pointers (`prefix_hash_key` — `lib/prefix.c:1397`,
   `prefix_cmp`) rather than per-AFI inline compare, and every node is
-  **refcounted** (`route_lock_node()`/`route_unlock_node()`), which adds an
-  atomic RMW per touch.
+  (**refcounted** (`route_lock_node()`/`route_unlock_node()` — `lib/table.h:253`,
+  a plain increment, since bgpd table mutation is single-threaded). The lock
+  still costs a second cache-line touch and a lock/unlock pair per hop, and
+  delays node destruction via `route_node_delete()`.
 * Each trie node has a wrapped `struct bgp_dest` (`bgpd/bgp_table.h:75`) with
   flags, version, label, adjacency rb-tree root, etc. — ~120 bytes before the
   prefix even exists.
@@ -166,7 +179,9 @@ Packet path (multi-threaded, queue-hopping):
    loop (`bgp_process_reads()` — `bgpd/bgp_io.c`).
 2. **Main thread** `bgp_process_packet()` (`bgpd/bgp_packet.c:4150`)
    processes at most `BGP_PACKET_PROCESS_LIMIT` (= 100, `bgpd/bgp_io.h:13`)
-   packets per run, then yields.
+   packets per event in total — and per connection only `rpkt_quanta`
+   packets (default `BGP_READ_PACKET_MAX` = 10, `bgpd/bgp_io.h:12`, set at
+   `bgpd/bgpd.c:4190`) — then yields.
 3. `bgp_update_receive()` (`bgpd/bgp_packet.c:2407`) parses attributes
    (`bgp_attr_parse`) and NLRI, then per prefix calls `bgp_nlri_parse_ip()`
    (`bgpd/bgp_route.c:8741`) → `bgp_update()` (`bgpd/bgp_route.c:6113`) —
@@ -245,9 +260,11 @@ add-path, damping, VRFs). Phases are independently landable.
   ingest rate, dests/sec through the process queue, end-to-end convergence
   time, peak RSS, cache-miss counters via `perf`. The existing
   `result-b*`/`result-borrir-*` runs and nix labs are the starting point.
-* Kill the default 50 ms hold/yield on the process queue for burst traffic
-  (`bgpd/bgp_route.c:5485`) — make it adaptive (yield only when the loop
-  is starved), gated on measurements, with a conservative fallback.
+* Rework the process queue timing (`bgpd/bgp_route.c:5483-5485`): the 50 ms
+  *first-run* hold exists to keep CLI/timer fairness when the queue wakes;
+  the 50 ms yield bounds the main-loop slice. Make both adaptive (yield only
+  when the loop is starved, drop the initial hold under burst), gated on
+  measurements, with the conservative defaults kept configurable.
 
 ### Phase 1 — Per-prefix hot-path specialization (no architecture change)
 
@@ -365,7 +382,7 @@ nothing comparable, and keeping it is a *feature* for overload conditions.
 | Axis | BIRD | FRR (proposed) |
 | --- | --- | --- |
 | Exact-match lookup | per-type inline hash | per-AFI inline hash (same) |
-| Best path | 4-case incremental | 4-case incremental (same) + full-scan fallback with multipath/deterministic-MED correctness BIRD lacks |
+| Best path | 4-case incremental (`bgp_rte_recalculate()` fallback for deterministic MED — `proto/bgp/attrs.c:2421`) | 4-case incremental (same) + ordered full-rescan fallback for multipath/deterministic-MED corner cases |
 | Attr handling | one intern per packet | one intern per packet + process-wide encoded-blob cache (fewer encodes than BIRD per TX) |
 | Export grouping | per-channel buckets | update groups: same attr packing, *across peers* — fewer encodes still |
 | Overload behavior | none (single loop) | work-queue coalescing + batch mode (feature) |
