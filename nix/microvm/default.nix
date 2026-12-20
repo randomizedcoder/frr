@@ -20,10 +20,10 @@
 #     extra = { ... };           # passed to the test as lab.extra
 #   };
 #   lab.runner  # bin/<name> (interactive) and bin/test-<name>
+#   lab.check   # sandboxed run, requiredSystemFeatures = [ "kvm" ]
 #
 # mem and vcpu size every guest; nodeSizes.<node> = { mem; vcpu; }
 # overrides either for one node.
-#   lab.check   # sandboxed run, requiredSystemFeatures = [ "kvm" ]
 #
 # Node i (1-based, nodes sorted by name) gets loopback 10.0.0.i/32. Link j
 # (1-based, in list order) is 10.255.j.0/30, .1 on its first node and .2 on
