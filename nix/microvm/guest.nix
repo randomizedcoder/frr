@@ -113,15 +113,17 @@
     };
     services."serial-getty@ttyS0".enable = lib.mkForce false;
   };
-  boot.kernelModules = [
-    "virtio_console"
-    "mpls_router"
-    "mpls_iptunnel"
-  ];
-  boot.kernel.sysctl = {
-    "net.ipv4.ip_forward" = 1;
-    "net.ipv6.conf.all.forwarding" = 1;
-    "net.mpls.platform_labels" = 1048575;
+  boot = {
+    kernelModules = [
+      "virtio_console"
+      "mpls_router"
+      "mpls_iptunnel"
+    ];
+    kernel.sysctl = {
+      "net.ipv4.ip_forward" = 1;
+      "net.ipv6.conf.all.forwarding" = 1;
+      "net.mpls.platform_labels" = 1048575;
+    };
+    kernelParams = [ "console=ttyS0,115200" ];
   };
-  boot.kernelParams = [ "console=ttyS0,115200" ];
 }
