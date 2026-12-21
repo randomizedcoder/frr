@@ -39,6 +39,7 @@ let
     mkdir $out/bgp
     cp ${./bgp/bench.py} $out/bgp/bench.py
     cp ${../microvm/hostguard.py} $out/hostguard.py
+    cp ${../microvm/agent.py} $out/agent.py
   '';
 in
 {

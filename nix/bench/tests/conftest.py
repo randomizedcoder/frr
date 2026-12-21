@@ -1,4 +1,4 @@
-"""Make nix/bench, nix/bench/bgp and nix/microvm (hostguard) importable from the tests."""
+"""Make nix/bench, nix/bench/bgp and nix/microvm (hostguard, agent) importable from the tests."""
 
 import os
 import sys
