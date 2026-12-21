@@ -4,7 +4,8 @@ Phases, each timed on the host clock:
 
     sessions   DUT-sink session up; probes start on the DUT and the sink
     load       T0, then every feeder replays its stream to the DUT
-    converge   Loc-RIB, FIB and sink counts reach `count` and hold
+    converge   Loc-RIB, FIB and sink counts reach `count` and hold; the
+               next phase waits for both the sink and the DUT's FIB
     churn      one feeder withdraws `churn` prefixes, then re-announces them
     withdraw   every feeder closes its session; the sink count drops to 0
 
@@ -28,9 +29,9 @@ import time
 from pathlib import Path
 
 try:
-    from probe import converged
+    from probe import bird_protocol_routes, converged
 except ImportError:  # in the runner, run() adds the tools path first
-    converged = None
+    bird_protocol_routes = converged = None
 
 PATH = "PATH=/run/current-system/sw/bin:/run/wrappers/bin"
 SAMPLES = "/tmp/samples.jsonl"
@@ -161,6 +162,25 @@ def updates_received(sink, dut_address):
     return data.get(dut_address, {}).get("messageStats", {}).get("updatesRecv")
 
 
+def dut_fib(dut, daemon):
+    """Routes the DUT's BGP daemon has installed in the kernel (zebra FIB or BIRD kernel4)."""
+    if daemon == "bird":
+        return bird_protocol_routes(
+            dut.succeed("birdc -s /run/bird.ctl show protocols all kernel4")
+        )[1]
+    data = json.loads(dut.vtysh("show ip route summary json") or "{}")
+    return sum(r.get("fib", 0) for r in data.get("routes", []) if r.get("type") in ("ebgp", "ibgp"))
+
+
+def wait_fib(dut, daemon, target, timeout):
+    def check():
+        n = dut_fib(dut, daemon)
+        assert n == target, f"FIB: DUT has {n} of {target} routes installed"
+
+    wait_for(check, timeout=timeout, interval=1)  # noqa: F821 (injected by runner.py)
+    print(f"FIB: DUT at {target}", flush=True)
+
+
 def wait_count(sink, dut_address, target, timeout, label):
     def check():
         n = sink_count(sink, dut_address)
@@ -182,8 +202,8 @@ def read_samples(guest):
 def run(lab):
     ex = lab.extra
     sys.path.insert(0, ex["tools"])
-    global converged
-    from probe import converged
+    global converged, bird_protocol_routes
+    from probe import bird_protocol_routes, converged
 
     tools, daemon, count, churn = ex["tools"], ex["daemon"], ex["count"], ex["churn"]
     stable, interval, timeout = ex["stable"], ex["interval"], ex["timeout"]
@@ -218,8 +238,9 @@ def run(lab):
         )
     print(f"load: {len(feeders)} feeder(s) streaming {count} prefixes", flush=True)
 
-    # converge
+    # converge: the sink has every prefix and the DUT has installed them all
     wait_count(sink, dut_address, count, timeout, "converge")
+    wait_fib(dut, daemon, count, timeout)
     time.sleep(stable + 3 * interval)
     updates_out = updates_received(sink, dut_address)
     if perf:
@@ -250,6 +271,7 @@ def run(lab):
     for guest, _f in feeders:
         guest.succeed("systemctl stop replay")
     wait_count(sink, dut_address, 0, timeout, "withdraw")
+    wait_fib(dut, daemon, 0, timeout)
     time.sleep(stable + 3 * interval)
     marks["end"] = time.time()
 
@@ -276,5 +298,7 @@ def run(lab):
     }
     (Path(lab.output) / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps({k: v for k, v in result.items() if k not in ("marks",)}), flush=True)
-    missing = [k for k in ("t_sink", "t_locrib", "cpu_s", "withdraw_t") if result[k] is None]
+    missing = [
+        k for k in ("t_sink", "t_locrib", "t_fib", "cpu_s", "withdraw_t") if result[k] is None
+    ]
     assert not missing, f"no value for {missing}; see samples-*.jsonl"
