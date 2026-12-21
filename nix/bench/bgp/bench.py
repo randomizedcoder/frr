@@ -194,6 +194,16 @@ def unit(guest, name, command):
     guest.succeed(f"systemd-run --unit={name} --collect --setenv={PATH} {command}")
 
 
+def wait_sampling(guest, timeout):
+    """Two samples on file, so cpu_s has a reading before T0 even when the probe is slow."""
+
+    def check():
+        n = int(guest.succeed(f"cat {SAMPLES} 2>/dev/null | wc -l").strip() or 0)
+        assert n >= 2, f"probe: {n} sample(s) on {guest.name}"
+
+    wait_for(check, timeout=timeout, interval=0.5)  # noqa: F821 (injected by runner.py)
+
+
 def read_samples(guest):
     text = guest.execute(f"cat {SAMPLES}", timeout=60, check=False)["stdout"]
     return [json.loads(line) for line in text.splitlines() if line.strip()]
@@ -224,7 +234,8 @@ def run(lab):
     if perf:
         unit(dut, "perf", f"perf record -g -o /tmp/perf.data -p $(pidof {process})")
     updates_before = updates_received(sink, dut_address)
-    time.sleep(3 * interval)
+    wait_sampling(dut, 30)
+    wait_sampling(sink, 30)
 
     # load
     marks = {"t0": time.time()}
