@@ -149,6 +149,43 @@ The aggregates also contain `triage/`. Its `high-confidence.txt` lists
 findings in security-relevant code (the protocol parsers, ZAPI and netlink)
 that more than one tool flagged, or that a high-signal checker flagged.
 
+## BGP benchmark
+
+`nix/bench` measures how fast bgpd takes in, selects and sends on routes,
+as a lab of `feeder1..N -> dut -> sink` microVMs (plan:
+`doc/developer/bgp-fast-route-processing-plan.md` on `perf/doc`).
+
+- Feeders replay a generated UPDATE stream (`nlri/gen.py`, cached as a
+  store path) with a minimal speaker (`nlri/replay.py`).
+- The DUT is `frr-base`, `frr-cand`, `bird2` or `bird3`. The two FRR
+  sides are release-style builds (`-O2 -g`, frame pointers, unstripped) of
+  the `frr-bench-base` and `frr-bench-cand` inputs.
+- The sink is frr-base with `bgp no-rib`; it only counts.
+- Phases: load (T0), converge (Loc-RIB, FIB, sink), churn (withdraw and
+  re-announce a tenth), withdraw-all. Times are on the host clock.
+- Each run writes `result.json` (bgpd CPU seconds, times per phase,
+  UPDATEs to the sink, peak RSS) and the raw samples.
+
+```sh
+nix build .#checks.x86_64-linux.bench-unit    # pytest, no VM, seconds
+nix build .#checks.x86_64-linux.bench-smoke   # 10k routes on frr-base, kvm
+
+# base vs candidate, interleaved, 5 runs each; nix build args after --
+nix run path:.#bench-bgp -- --scenario v4-1m-packed-1attr \
+  --dut frr-base,frr-cand --repeat 5 --cpus 0-11 --load-guard \
+  -- --override-input frr-bench-cand 'git+file:///home/das/Downloads/frr?ref=perf/x'
+
+# A/A noise floor: the second frr-base is labelled frr-base#2
+nix run path:.#bench-bgp -- --scenario v4-1m-packed-1attr --dut frr-base,frr-base --repeat 3
+
+nix run path:.#bench-bgp-smoke-10k-bird2      # one run of one lab
+```
+
+Results go to `~/.cache/frr-bench/<time>/<dut>-<rep>/`. `report.txt` holds
+the median, min, max and spread per metric and DUT, with the verdict of
+each row in `nix/bench/scenarios.nix`. BIRD rows are recorded, never
+judged. `--perf` adds `perf-report.txt` (bgpd from T0 to convergence).
+
 ## Module map
 
 ```
@@ -165,6 +202,10 @@ nix/
   microvm/                mkLab: N-router microVM labs (guest, frr module, agent, runner)
   labs/isis-flex-algo/    3-router IS-IS Flex-Algo election lab (PR #24057)
   labs/topotest/          one upstream topotest as root in a microVM
+  bench/                  BGP benchmark: unit checks, NLRI generator, replay speaker
+    bgp/                  feeders -> DUT -> sink labs, lab test (bench.py)
+    scenarios.nix         Layer C scenarios and their compare rows
+    probe.py compare.py driver.py   sampler, verdicts, interleaved runs
   analysis/
     default.nix           aggregator: mkCompileDbReport, mkSourceReport, mkAggregate
     roots.nix             analysed directories + generated-file regex

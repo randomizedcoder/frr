@@ -81,6 +81,22 @@ def check_clamped(data, warnings):
     assert any("clamped to 50" in w for w in warnings)
 
 
+def withdrawn(data):
+    return [p for u in updates(data) for p in u["withdrawn"]]
+
+
+def withdraws(announce):
+    """Check: the stream withdraws exactly what `announce` announces, nothing else."""
+
+    def check(data, _warnings):
+        ups = updates(data)
+        assert sorted(withdrawn(data)) == sorted(announced(gen.generate(announce)))
+        assert not any(u["nlri"] or u["eor"] for u in ups)
+        assert max(len(raw) for _, _, raw in messages(data)) <= codec.MAX_MSG
+
+    return check
+
+
 # (tag, description, params, expected: a check function or an error substring)
 CASES = [
     ("pos", "packed IPv4, one attr set", Params(count=1000), check_v4_1k),
@@ -138,6 +154,19 @@ CASES = [
         "address space exhausted",
     ),
     ("corner", "more attr sets than prefixes", Params(count=50, attr_sets=500), check_clamped),
+    (
+        "pos",
+        "withdraw: IPv4 withdrawn routes, packed, no End-of-RIB",
+        Params(count=2000, withdraw=True),
+        withdraws(Params(count=2000)),
+    ),
+    (
+        "pos",
+        "withdraw: IPv6 via MP_UNREACH_NLRI",
+        Params(afi="ipv6", count=500, withdraw=True),
+        withdraws(Params(afi="ipv6", count=500)),
+    ),
+    ("bound", "withdraw: empty set is an empty stream", Params(count=0, withdraw=True), b""),
 ]
 
 
@@ -151,6 +180,9 @@ def test_generate(tag, description, params, expected):
             gen.generate(params, warn=warnings.append)
         return
     data = gen.generate(params, warn=warnings.append)
+    if isinstance(expected, bytes):
+        assert data == expected
+        return
     expected(data, warnings)
 
 
@@ -159,6 +191,13 @@ def test_pos_deterministic():
     a = gen.generate(Params(count=5000, attr_sets=7, seed=3))
     b = gen.generate(Params(count=5000, attr_sets=7, seed=3))
     assert hashlib.sha256(a).digest() == hashlib.sha256(b).digest()
+
+
+def test_corner_churn_subset():
+    """corner: a tenth of the count, same length mix, is a subset of the full set (churn)."""
+    full = set(announced(gen.generate(Params(count=10000, seed=1))))
+    tenth = announced(gen.generate(Params(count=1000, seed=7)))
+    assert len(tenth) == 1000 and set(tenth) <= full
 
 
 def test_corner_different_seed():

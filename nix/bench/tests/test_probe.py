@@ -1,7 +1,13 @@
 """Table 1.3: the convergence detector, a pure function over samples."""
 
+import json
+import socket
+import threading
+import time
+
 import pytest
 
+import probe
 from probe import converged
 
 M = 1_000_000
@@ -84,3 +90,131 @@ def test_converged(tag, description, samples, kwargs, expected):
     result = converged(samples, M, **{"stable_s": 2.0, **kwargs})
     for name, value in expected.items():
         assert getattr(result, name) == value, f"{name}: {getattr(result, name)!r} != {value!r}"
+
+
+# BIRD CLI parsing (formats from BIRD nest/rt-show.c and nest/proto.c).
+BIRD_CASES = [
+    (
+        "pos",
+        "route count",
+        probe.bird_route_count,
+        "1000 of 1000 routes for 1000 networks in table master4\n",
+        1000,
+    ),
+    (
+        "pos",
+        "protocol routes, no filtered",
+        probe.bird_protocol_routes,
+        "    Routes:         10 imported, 5 exported, 10 preferred\n",
+        (10, 5),
+    ),
+    (
+        "pos",
+        "protocol routes with filtered",
+        probe.bird_protocol_routes,
+        "    Routes:         10 imported, 2 filtered, 7 exported, 8 preferred\n",
+        (10, 7),
+    ),
+    ("neg", "daemon not answering: count 0", probe.bird_route_count, "", 0),
+    ("neg", "protocol not found: zeros", probe.bird_protocol_routes, "syntax error\n", (0, 0)),
+    (
+        "corner",
+        "other tables ignored",
+        probe.bird_route_count,
+        "4 of 4 routes for 4 networks in table master6\n7 of 9 routes for 7 networks in table master4\n",
+        7,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "tag,description,parse,text,expected", BIRD_CASES, ids=[f"{c[0]}: {c[1]}" for c in BIRD_CASES]
+)
+def test_bird_parse(tag, description, parse, text, expected):
+    assert parse(text) == expected
+
+
+def test_pos_sample_loop_writes_wall_clock(tmp_path):
+    """pos: the sampler writes `count` JSON lines stamped with the wall clock."""
+    out = tmp_path / "s.jsonl"
+    before = time.time()
+    probe.sample_loop(out, 0.01, sampler=lambda: {"locrib": 1}, count=3)
+    lines = [json.loads(line) for line in out.read_text().splitlines()]
+    assert len(lines) == 3 and all(before - 0.001 <= r["t"] <= time.time() + 1 for r in lines)
+
+
+class FakeVty(threading.Thread):
+    """A daemon vty socket: answers each NUL-terminated command with a scripted reply."""
+
+    def __init__(self, path, replies, chunk=None, close_after=None):
+        super().__init__(daemon=True)
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(path))
+        self.listener.listen(4)
+        self.replies = replies
+        self.chunk = chunk  # send replies in pieces of this many bytes
+        self.close_after = close_after  # close the connection after N commands
+        self.commands = []
+        self.connections = 0
+
+    def run(self):
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            self.connections += 1
+            with conn:
+                buf = b""
+                while True:
+                    data = conn.recv(4096)
+                    if not data:
+                        break
+                    buf += data
+                    while b"\0" in buf:
+                        command, buf = buf.split(b"\0", 1)
+                        self.commands.append(command.decode())
+                        reply = self.replies.get(command.decode(), "").encode() + b"\0\0\0\0"
+                        step = self.chunk or len(reply)
+                        for i in range(0, len(reply), step):
+                            conn.sendall(reply[i : i + step])
+                            time.sleep(0.001)
+                        if self.close_after and len(self.commands) % self.close_after == 0:
+                            break
+                    else:
+                        continue
+                    break
+
+
+def fake(tmp_path, replies, **kw):
+    server = FakeVty(tmp_path / "bgpd.vty", replies, **kw)
+    server.start()
+    return server, probe.Vty("bgpd", directory=str(tmp_path), timeout=5)
+
+
+def test_pos_vty_json(tmp_path):
+    """pos: a JSON reply is parsed; one connection serves many commands."""
+    server, client = fake(tmp_path, {"show x json": '{"ribCount": 7}'})
+    assert [client.json("show x json")["ribCount"] for _ in range(3)] == [7, 7, 7]
+    assert server.connections == 1 and server.commands == ["show x json"] * 3
+
+
+def test_corner_vty_reply_in_pieces(tmp_path):
+    """corner: the reply and its terminator arrive split over many reads."""
+    _server, client = fake(tmp_path, {"c": '{"a": "' + "x" * 5000 + '"}'}, chunk=3)
+    assert client.json("c")["a"] == "x" * 5000
+
+
+def test_neg_vty_no_daemon(tmp_path):
+    """neg: no socket (daemon down): empty result, no exception."""
+    client = probe.Vty("bgpd", directory=str(tmp_path), timeout=1)
+    assert client.json("show x json") == {}
+
+
+def test_corner_vty_reconnects(tmp_path):
+    """corner: the daemon drops the connection; the next command reconnects."""
+    server, client = fake(tmp_path, {"c": '{"n": 1}'}, close_after=1)
+    assert client.json("c") == {"n": 1}
+    assert client.json("c") in ({}, {"n": 1})  # may hit the closed socket once
+    assert client.json("c") == {"n": 1}
+    assert server.connections >= 2

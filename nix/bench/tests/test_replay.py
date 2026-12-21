@@ -1,5 +1,6 @@
 """Table 1.2: the replay speaker, against an in-process fake BGP peer."""
 
+import itertools
 import socket
 import struct
 import threading
@@ -54,7 +55,7 @@ class FakePeer(threading.Thread):
                 self.serve(conn)
         except EOFError:
             pass
-        except Exception as error:  # surfaced by the test
+        except Exception as error:  # noqa: BLE001 (surfaced by the test)
             self.error = error
         finally:
             self.listener.close()
@@ -167,7 +168,7 @@ def test_bound_hold_shorter_than_stream():
     assert duration > 3
     keepalives = [t for t, kind in peer.arrivals if kind == codec.KEEPALIVE]
     assert len(keepalives) >= int(duration) - 1
-    gaps = [b - a for a, b in zip(keepalives, keepalives[1:])]
+    gaps = [b - a for a, b in itertools.pairwise(keepalives)]
     assert max(gaps) < 3
 
 

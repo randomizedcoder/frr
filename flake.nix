@@ -148,7 +148,7 @@
           doCheck = false;
           pnameSuffix = "-lab";
         };
-        # Release-style builds (-O2 -g, USDT) of the two benchmark sides.
+        # Release-style builds (-O2 -g, frame pointers) of the two benchmark sides.
         mkBenchFrr =
           side: benchSrc:
           import ./nix/derivation.nix {
@@ -163,6 +163,21 @@
           };
         frrBenchBase = mkBenchFrr "base" frr-bench-base;
         frrBenchCand = mkBenchFrr "cand" frr-bench-cand;
+        # feeders -> DUT -> sink labs per scenario and DUT, the bench-bgp
+        # driver and checks.bench-smoke (nix/bench/bgp).
+        benchBgp = import ./nix/bench/bgp {
+          inherit pkgs lib microvmLib;
+          inherit bench;
+          scenarios = import ./nix/bench/scenarios.nix;
+          frrBase = frrBenchBase;
+          frrCand = frrBenchCand;
+          revs = {
+            frr-base = frr-bench-base.rev or "unknown";
+            frr-cand = frr-bench-cand.rev or frr-bench-cand.dirtyRev or "unknown";
+            bird2 = pkgs.bird2.version;
+            bird3 = pkgs.bird3.version;
+          };
+        };
         isisFlexAlgoLab = import ./nix/labs/isis-flex-algo {
           inherit microvmLib;
           frr = frrLab;
@@ -231,6 +246,7 @@
           frr-bench-cand = frrBenchCand;
           isis-flex-algo = isisFlexAlgoLab.runner;
         }
+        // lib.optionalAttrs (system == "x86_64-linux") benchBgp.packages
         // lib.optionalAttrs (system == "x86_64-linux") (lib.mapAttrs (_: lab: lab.runner) newLabs);
 
         checks =
@@ -243,6 +259,7 @@
           // lib.optionalAttrs (system == "x86_64-linux") {
             bgp-link-bandwidth = bgpLab.check;
             isis-flex-algo = isisFlexAlgoLab.check;
+            bench-smoke = benchBgp.smoke;
           }
           // lib.optionalAttrs (system == "x86_64-linux") (lib.mapAttrs (_: lab: lab.check) newLabs);
 
@@ -250,6 +267,7 @@
           isisFlexAlgoLab.apps
           // lib.concatMapAttrs (_: lab: lab.apps) newLabs
           // topotestIsisFadLab.apps
+          // benchBgp.apps
           // {
             bgp-link-bandwidth = {
               type = "app";

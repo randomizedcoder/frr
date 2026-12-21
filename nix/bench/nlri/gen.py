@@ -9,10 +9,10 @@ the prefix-to-attribute-set assignment, never the prefix set.
 """
 
 import argparse
-from dataclasses import dataclass
 import ipaddress
 import random
 import sys
+from dataclasses import dataclass
 
 try:
     from . import codec
@@ -37,6 +37,7 @@ class Params:
     as_path_len: int = 1
     nexthop: str = None
     nexthop_ll: str = None  # IPv6 only: adds a link-local next hop (32 B)
+    withdraw: bool = False  # withdraw the prefixes instead; no End-of-RIB
 
 
 def parse_len_mix(text):
@@ -109,6 +110,8 @@ def generate(p, warn=None):
         groups[k % attr_sets].append(prefix)
 
     max_len = codec.MAX_EXT_MSG if p.ext_msg else codec.MAX_MSG
+    if p.withdraw:
+        return _withdrawals(v4, prefixes, max_len)
     asns = [p.asn] * p.as_path_len
     nexthops = [p.nexthop or "2001:db8::1"]
     if not v4 and p.nexthop_ll:
@@ -139,6 +142,28 @@ def generate(p, warn=None):
     return bytes(out)
 
 
+def _withdrawals(v4, prefixes, max_len):
+    """Withdrawn routes (IPv4) or MP_UNREACH_NLRI (IPv6), packed to max_len."""
+    afi = codec.AFI_IPV4 if v4 else codec.AFI_IPV6
+
+    def message(batch):
+        data = b"".join(batch)
+        return codec.update(withdrawn=data) if v4 else codec.update(codec.mp_unreach(afi, data))
+
+    fixed = len(message([]))
+    out, batch, size = bytearray(), [], fixed
+    for prefix in prefixes:
+        enc = codec.encode_prefix(prefix)
+        if batch and size + len(enc) > max_len:
+            out += message(batch)
+            batch, size = [], fixed
+        batch.append(enc)
+        size += len(enc)
+    if batch:
+        out += message(batch)
+    return bytes(out)
+
+
 def _update(v4, attrs, nexthops, batch):
     nlri = b"".join(batch)
     if v4:
@@ -159,6 +184,7 @@ def main(argv=None):
     ap.add_argument("--as-path-len", type=int, default=1)
     ap.add_argument("--nexthop", default=None)
     ap.add_argument("--nexthop-ll", default=None)
+    ap.add_argument("--withdraw", action="store_true")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
     try:
@@ -174,6 +200,7 @@ def main(argv=None):
             as_path_len=args.as_path_len,
             nexthop=args.nexthop,
             nexthop_ll=args.nexthop_ll,
+            withdraw=args.withdraw,
         )
         data = generate(params)
     except (GenError, ValueError) as error:

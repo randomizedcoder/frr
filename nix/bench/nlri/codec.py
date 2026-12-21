@@ -111,10 +111,15 @@ def update(attrs=b"", nlri=b"", withdrawn=b""):
     return message(UPDATE, body)
 
 
+def mp_unreach(afi, nlri=b""):
+    value = struct.pack("!HB", afi, SAFI_UNICAST) + nlri
+    return attribute(FLAG_OPTIONAL | FLAG_EXTLEN, MP_UNREACH, value)
+
+
 def end_of_rib(afi):
     if afi == AFI_IPV4:
         return update()
-    return update(attribute(FLAG_OPTIONAL, MP_UNREACH, struct.pack("!HB", afi, SAFI_UNICAST)))
+    return update(mp_unreach(afi))
 
 
 # --- decoding ---------------------------------------------------------------
@@ -178,6 +183,10 @@ def decode_update(body):
         afi, _safi, nhlen = struct.unpack_from("!HBB", value, 0)
         result["mp_nexthop"] = value[4 : 4 + nhlen]
         result["nlri"] = decode_prefixes(value[5 + nhlen :], afi)
+    if MP_UNREACH in attrs and len(attrs[MP_UNREACH]) > 3:
+        value = attrs[MP_UNREACH]
+        (afi,) = struct.unpack_from("!H", value, 0)
+        result["withdrawn"] = withdrawn + decode_prefixes(value[3:], afi)
     if not withdrawn and not attrs and not nlri:
         result["eor"] = AFI_IPV4
     elif set(attrs) == {MP_UNREACH} and len(attrs[MP_UNREACH]) == 3:

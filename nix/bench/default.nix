@@ -35,6 +35,9 @@ let
     cp -r ${./tests} $out/tests
     cp ${./probe.py} $out/probe.py
     cp ${./compare.py} $out/compare.py
+    cp ${./driver.py} $out/driver.py
+    mkdir $out/bgp
+    cp ${./bgp/bench.py} $out/bgp/bench.py
     cp ${../microvm/hostguard.py} $out/hostguard.py
   '';
 in
@@ -58,6 +61,6 @@ in
   nlriSet =
     name: args:
     pkgs.runCommand "nlri-${name}" { nativeBuildInputs = [ python ]; } ''
-      python ${./nlri}/gen.py ${lib.escapeShellArgs (lib.cli.toGNUCommandLine { } args)} --out $out
+      python ${./nlri}/gen.py ${lib.cli.toCommandLineShellGNU { } args} --out $out
     '';
 }

@@ -1,8 +1,10 @@
 """Table 1.4: verdicts from compare.py."""
 
+import json
+
 import pytest
 
-from compare import median, verdict
+from compare import median, report, verdict
 
 GAIN = {"kind": "gain", "bound": 0.8, "reps": 5}
 NOREG = {"kind": "noregress", "bound": 1.05, "reps": 5}
@@ -50,6 +52,16 @@ CASES = [
         "3/5 base",
     ),
     ("corner", "ref row (BIRD)", runs(10.0), runs(3.0), {"kind": "ref"}, 0.03, "RECORDED", ""),
+    (
+        "corner",
+        "info row: no verdict",
+        runs(10.0),
+        runs(30.0),
+        {"kind": "info"},
+        0.03,
+        "RECORDED",
+        "",
+    ),
 ]
 
 
@@ -67,3 +79,29 @@ def test_verdict(tag, description, base, cand, row, noise, status, note):
 def test_corner_even_runs_median():
     """corner: four runs: the median is the mean of the middle two."""
     assert median([1.0, 2.0, 4.0, 100.0]) == 3.0
+
+
+def write_run(directory, name, data):
+    (directory / name).mkdir()
+    (directory / name / "result.json").write_text(json.dumps(data))
+
+
+def test_pos_report_labels_and_info_rows(tmp_path):
+    """pos: runs group by label (A/A), the row gets a verdict, other metrics are RECORDED."""
+    for i, cpu in enumerate([10.0, 10.2, 9.9, 10.1, 10.0]):
+        write_run(tmp_path, f"a-{i}", {"dut": "frr-base", "cpu_s": cpu, "t_sink": 5.0})
+        write_run(
+            tmp_path,
+            f"b-{i}",
+            {"dut": "frr-base", "label": "frr-base#2", "cpu_s": cpu, "t_sink": 5.0},
+        )
+    write_run(tmp_path, "bird", {"dut": "bird2", "cpu_s": 3.0, "t_sink": 2.0})
+    table = report(tmp_path, [{"metric": "cpu_s", "kind": "noregress", "bound": 1.05, "reps": 5}])
+    lines = table.splitlines()
+    cand = next(line for line in lines if line.startswith("cpu_s") and "frr-base#2" in line)
+    assert "PASS 1.000x" in cand
+    bird = next(line for line in lines if line.startswith("cpu_s") and "bird2" in line)
+    assert "RECORDED" in bird and "reference DUT" in bird
+    sink = next(line for line in lines if line.startswith("t_sink") and "frr-base#2" in line)
+    assert "RECORDED 1.000x" in sink
+    assert not any(line.startswith("churn_t") for line in lines)  # no values, no line

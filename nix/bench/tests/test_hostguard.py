@@ -1,7 +1,6 @@
 """Table 1.5: runner load guard and CPU pinning (nix/microvm/hostguard.py)."""
 
 import pytest
-
 from hostguard import GuardError, check_load, parse_cpus
 
 # (tag, description, load1, nproc, force, expected ok, expected reason substring)
