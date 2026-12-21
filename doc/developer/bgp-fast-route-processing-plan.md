@@ -479,6 +479,36 @@ The pure functions are covered by **`checks.bench-unit`** (pytest under
 * the base-vs-base noise is under 5%;
 * the BIRD DUT reaches the same sink count as FRR.
 
+**As built** (branch `perf/harness`, merged into `nix-flake`). Where it
+differs from the above:
+
+| Area | Plan | As built, and why |
+|---|---|---|
+| Bench profile | `--enable-usdt` | No USDT. Upstream `bgp_fsm.c:3672` passes 5 arguments to `frrtrace(2, …)`, so a USDT build fails. The profile is `-O2 -g`, frame pointers, unstripped. |
+| Load guard | Always on | Opt-in with `--load-guard`, so existing labs behave as before. |
+| 1.3 bound row | "Target on the last sample before the timeout" | Two rows: held exactly `stable_s` at the timeout converges; one sample short times out. A single sample can never be stable. |
+| Sampler | vtysh every 200 ms | The daemons' vty sockets every 500 ms. Starting vtysh per sample gave one sample per 3 s on a loaded host. |
+| Clocks | — | Guests set their clock to the second at boot, so each guest's offset to the host is measured over the agent and every time is on the host clock. |
+| Churn | "10% churn" | Feeder 1 withdraws a tenth of the set, then re-announces it (`gen.py --withdraw`). Each half is timed by the sink count. |
+| Sink | frr-base | frr-base with `bgp no-rib`: it only counts. |
+| Driver | `--dut a,b,c` | Arguments after `--` go to `nix build` (for example `--override-input frr-bench-cand …`). A repeated DUT is labelled `<dut>#2`, which makes an A/A run. |
+| Extra tests | — | Withdraw-mode rows (1.1), BIRD CLI and vty-socket rows (1.3), plus tables for `driver.py` and the `bench.py` metrics. |
+| Converged | Sink count | Sink count, then the DUT's FIB count; withdraw-all waits for the FIB to empty. zebra trails bgpd by tens of seconds at 1M routes, so without this `t_fib` was never seen. |
+| Guest agent | — | Replies are written in a loop: a virtio console write takes at most 32 KiB, and longer replies were cut off on a loaded host. |
+
+**First runs** (2026-12-20, `v4-1m-packed-1attr`, 1 feeder, kvm). The host
+was carrying load 45-65 from other VMs, so these numbers are not
+benchmarks yet:
+
+* **A/A, frr-base twice, 3 reps:** all runs pass, but the spread is 24% on
+  `cpu_s` and up to 88% on the time metrics. The 5% gate is not met, so
+  `compare.py` reports INCOMPLETE. Redo it on a quiet host with `--cpus`.
+* **BIRD parity:** bird2, bird3 and frr-base each reach 1M on the sink and
+  0 after withdraw-all. In one round: FIB installed in 50 s for FRR (zebra), 20 s for
+  bird2 and 12 s for bird3. RSS is 0.97 GB for bgpd plus 0.85 GB for zebra, against
+  0.11 GB for bird2 and 0.22 GB for bird3. FRR sends ~140 UPDATEs to the sink and BIRD
+  ~1900: about 7,000 prefixes per UPDATE against about 500.
+
 ### Step 2 — Layers A and B on master
 
 * **Layer A:** §5.1, branch `perf/test-bestpath`. It is test-only, so every
@@ -688,7 +718,7 @@ How each test table runs:
 | 4c | `make check`, plus the ASan build | `perf/mempool` |
 | 5a, 5d | topotest lab, `bgp_fast_path` | `perf/fast-path` |
 | Layer B | `nix run .#bench-equiv` | `nix-flake` |
-| Layer C | `nix run .#bench-bgp`, `frr-bench-cand` pointed at a `perf/*` branch | `nix-flake` |
+| Layer C | `nix run .#bench-bgp -- --scenario S --dut frr-base,frr-cand -- --override-input frr-bench-cand <ref>` | `nix-flake` |
 
 ---
 
