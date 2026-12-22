@@ -144,7 +144,7 @@ void bfd_xmttimer_update(struct bfd_session *bs, uint64_t jitter)
 	if (bs->sock == -1 || (CHECK_FLAG(bs->flags, BFD_SESS_FLAG_SHUTDOWN) &&
 			       (bs->ses_state != PTM_BFD_ADM_DOWN || bs->admindown_tx_left == 0))) {
 		bs->xmt_TO_actual = 0; /* Unscheduled */
-		frrtrace(4, frr_bfd, xmttimer_schedule, bs, jitter, false);
+		frrtrace(3, frr_bfd, xmttimer_schedule, bs, jitter, false);
 		return;
 	}
 
@@ -152,7 +152,7 @@ void bfd_xmttimer_update(struct bfd_session *bs, uint64_t jitter)
 
 	event_add_timer_tv(master, bfd_xmt_cb, bs, &tv, &bs->xmttimer_ev);
 	event_set_tardy_threshold(bs->xmttimer_ev, bs->xmt_TO / 2);
-	frrtrace(4, frr_bfd, xmttimer_schedule, bs, jitter, true);
+	frrtrace(3, frr_bfd, xmttimer_schedule, bs, jitter, true);
 }
 
 void bfd_echo_xmttimer_update(struct bfd_session *bs, uint64_t jitter)
