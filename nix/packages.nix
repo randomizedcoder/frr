@@ -15,6 +15,15 @@
 
 { pkgs }:
 
+let
+  # semgrep is a Python application: listing it directly would propagate
+  # its interpreter's headers into the shell's cflags next to python3's,
+  # and configure's Python dev check fails on the mix. Expose its bins only.
+  semgrepBin = pkgs.runCommand "semgrep-bin" { } ''
+    mkdir -p $out/bin
+    ln -s ${pkgs.semgrep}/bin/* $out/bin/
+  '';
+in
 rec {
   nativeBuildInputs = with pkgs; [
     autoconf
@@ -59,7 +68,7 @@ rec {
     clang-analyzer
     cppcheck
     flawfinder
-    semgrep
+    semgrepBin
     coccinelle
     bear
     valgrind
