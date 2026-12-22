@@ -178,6 +178,17 @@
             bird3 = pkgs.bird3.version;
           };
         };
+        # Layer B equivalence lab per DUT and the bench-equiv driver.
+        benchEquiv = import ./nix/bench/equiv {
+          inherit pkgs lib microvmLib;
+          inherit (bench) python;
+          frrBase = frrBenchBase;
+          frrCand = frrBenchCand;
+          revs = {
+            frr-base = frr-bench-base.rev or "unknown";
+            frr-cand = frr-bench-cand.rev or frr-bench-cand.dirtyRev or "unknown";
+          };
+        };
         isisFlexAlgoLab = import ./nix/labs/isis-flex-algo {
           inherit microvmLib;
           frr = frrLab;
@@ -247,6 +258,7 @@
           isis-flex-algo = isisFlexAlgoLab.runner;
         }
         // lib.optionalAttrs (system == "x86_64-linux") benchBgp.packages
+        // lib.optionalAttrs (system == "x86_64-linux") benchEquiv.packages
         // lib.optionalAttrs (system == "x86_64-linux") (lib.mapAttrs (_: lab: lab.runner) newLabs);
 
         checks =
@@ -268,6 +280,7 @@
           // lib.concatMapAttrs (_: lab: lab.apps) newLabs
           // topotestIsisFadLab.apps
           // benchBgp.apps
+          // benchEquiv.apps
           // {
             bgp-link-bandwidth = {
               type = "app";

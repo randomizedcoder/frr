@@ -186,6 +186,22 @@ the median, min, max and spread per metric and DUT, with the verdict of
 each row in `nix/bench/scenarios.nix`. BIRD rows are recorded, never
 judged. `--perf` adds `perf-report.txt` (bgpd from T0 to convergence).
 
+Layer B (output equivalence, plan doc §5.2) runs every row of
+`nix/bench/nlri/equiv.py` in one boot per DUT (2 feeders -> DUT -> sink)
+and compares base and cand row by row: each row's own expectations, plus
+identical normalised DUT RIB and FIB and sink RIB (IPv4 and IPv6):
+
+```sh
+nix run path:.#bench-equiv -- --dut frr-base,frr-base       # trust run, ~15 min
+nix run path:.#bench-equiv -- --dut frr-base,frr-cand \
+  -- --override-input frr-bench-cand 'git+file:///home/das/Downloads/frr?ref=perf/x'
+nix run path:.#bench-equiv -- --dut frr-base,frr-base --only duplicate,flap-1k
+```
+
+Results go to `~/.cache/frr-bench/equiv-<time>/`: `report.txt`, and per
+DUT `equiv.json` plus `<row>-dut.gz` / `<row>-sink.gz` (the normalised
+tables, for diffing a FAIL).
+
 ## Module map
 
 ```
@@ -204,6 +220,8 @@ nix/
   labs/topotest/          one upstream topotest as root in a microVM
   bench/                  BGP benchmark: unit checks, NLRI generator, replay speaker
     bgp/                  feeders -> DUT -> sink labs, lab test (bench.py)
+    equiv/                Layer B lab, lab test (test.py), bench-equiv driver (compare.py)
+    nlri/equiv.py snapshot.py   Layer B rows and streams, normalised RIB/FIB snapshots
     scenarios.nix         Layer C scenarios and their compare rows
     probe.py compare.py driver.py   sampler, verdicts, interleaved runs
   analysis/

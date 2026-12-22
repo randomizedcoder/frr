@@ -38,6 +38,10 @@ let
     cp ${./driver.py} $out/driver.py
     mkdir $out/bgp
     cp ${./bgp/bench.py} $out/bgp/bench.py
+    mkdir $out/equiv
+    cp ${./equiv/test.py} $out/equiv/test.py
+    cp ${./equiv/compare.py} $out/equiv/compare.py
+    cp ${./snapshot.py} $out/snapshot.py
     cp ${../microvm/hostguard.py} $out/hostguard.py
     cp ${../microvm/agent.py} $out/agent.py
   '';
