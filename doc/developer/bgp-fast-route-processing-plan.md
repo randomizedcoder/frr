@@ -516,6 +516,26 @@ benchmarks yet:
 * **Layer B:** §5.2, `nix/bench/equiv.nix`. It must pass base vs base
   before any bgpd change; that run is what makes the harness trusted.
 
+**As built (2026-12-22):**
+
+* **Layer A:** `perf/test-bestpath` @ `41b7b353e0`, the 20 rows of §5.1.
+  Two rows record current behaviour instead of the expected one:
+  * `bgp deterministic-med` no longer changes the winner. `83ad94694b`
+    removed the `BGP_PATH_DMED_SELECTED` filter from the sorted insertion,
+    so the MED-cycle winner depends on order with or without dmed. This
+    needs a fix before Step 5b's dmed rows mean anything.
+  * `aspath_str2aspath()` leaves the cached hop count at 0, so the test
+    builds paths with `aspath_add_seq()`. Fixed on `perf/fix-aspath-count`
+    (`0567df23e8`).
+* **Layer B:** `nix/bench/equiv/` on `nix-flake` @ `b5d52a3807`; run with
+  `nix run .#bench-equiv`. All 19 rows pass base vs base, and every RIB
+  and FIB table hashes the same.
+  * The "same sink UPDATE count" check in the unique-attrs row became a
+    recorded value: base vs base gave 22 vs 18, because packing depends
+    on timing.
+  * Not covered yet: GR restart in progress, and the fast-path counters
+    (they need Step 5).
+
 ### Step 3 — Profile and rank (no code, no tests)
 
 * Run master on the §5.3 rows with `--perf`, and store the flamegraphs
