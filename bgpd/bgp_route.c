@@ -3612,6 +3612,25 @@ static void bgp_route_select_timer_expire(struct event *event)
 	bgp_do_deferred_path_selection(bgp, afi, safi);
 }
 
+void bgp_path_info_move_to_head(struct bgp_dest *dest, struct bgp_path_info *pi)
+{
+	struct bgp_path_info *first = bgp_dest_get_bgp_path_info(dest);
+
+	if (pi == first)
+		return;
+
+	if (pi->next)
+		pi->next->prev = pi->prev;
+	if (pi->prev)
+		pi->prev->next = pi->next;
+
+	if (first)
+		first->prev = pi;
+	pi->next = first;
+	pi->prev = NULL;
+	bgp_dest_set_bgp_path_info(dest, pi);
+}
+
 void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 			struct bgp_maxpaths_cfg *mpath_cfg,
 			struct bgp_path_info_pair *result, afi_t afi,
@@ -5574,22 +5593,8 @@ static void bgp_process_internal(struct bgp *bgp, struct bgp_dest *dest,
 	 * scheduled.
 	 */
 	if (pi) {
-		struct bgp_path_info *first = bgp_dest_get_bgp_path_info(dest);
-
 		SET_FLAG(pi->flags, BGP_PATH_UNSORTED);
-
-		if (pi != first) {
-			if (pi->next)
-				pi->next->prev = pi->prev;
-			if (pi->prev)
-				pi->prev->next = pi->next;
-
-			if (first)
-				first->prev = pi;
-			pi->next = first;
-			pi->prev = NULL;
-			bgp_dest_set_bgp_path_info(dest, pi);
-		}
+		bgp_path_info_move_to_head(dest, pi);
 	}
 
 	/* already scheduled for processing? */
