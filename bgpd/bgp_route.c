@@ -3651,6 +3651,8 @@ void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 	char pfx_buf[PREFIX2STR_BUFFER + VRF_NAMSIZ + 64] = {};
 	char path_buf[PATH_ADDPATH_STR_BUFFER];
 	enum bgp_path_selection_reason reason = bgp_path_selection_none;
+	enum bgp_path_selection_reason dmed_reason = bgp_path_selection_none;
+	struct bgp_path_info *dmed_best = NULL;
 	bool unsorted_items = true;
 	uint32_t num_candidates = 0;
 
@@ -3678,6 +3680,8 @@ void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 
 		for (pi1 = bgp_dest_get_bgp_path_info(dest); pi1;
 		     pi1 = pi1->next) {
+			enum bgp_path_selection_reason group_reason = bgp_path_selection_first;
+
 			if (CHECK_FLAG(pi1->flags, BGP_PATH_DMED_CHECK))
 				continue;
 			if (BGP_PATH_HOLDDOWN(pi1))
@@ -3707,10 +3711,8 @@ void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 							    pi2->attr->aspath))
 					continue;
 
-				if (bgp_path_info_cmp(bgp, pi2, new_select,
-						      &paths_eq, mpath_cfg,
-						      debug, pfx_buf, afi, safi,
-						      &dest->reason)) {
+				if (bgp_path_info_cmp(bgp, pi2, new_select, &paths_eq, mpath_cfg,
+						      debug, pfx_buf, afi, safi, &group_reason)) {
 					bgp_path_info_unset_flag(dest,
 								 new_select,
 								 BGP_PATH_DMED_SELECTED);
@@ -3724,6 +3726,16 @@ void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 					       BGP_PATH_DMED_CHECK);
 			bgp_path_info_set_flag(dest, new_select,
 					       BGP_PATH_DMED_SELECTED);
+
+			/* Compare only the winners of the neighbour AS groups. */
+			if (!dmed_best) {
+				dmed_best = new_select;
+				dmed_reason = group_reason;
+			} else if (bgp_path_info_cmp(bgp, new_select, dmed_best, &paths_eq,
+						     mpath_cfg, debug, pfx_buf, afi, safi,
+						     &dmed_reason)) {
+				dmed_best = new_select;
+			}
 
 			if (debug) {
 				bgp_path_info_path_with_addpath_rx_str(
@@ -3988,6 +4000,15 @@ void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 	}
 
 	if (!unsorted_items) {
+		/*
+		 * Pairwise MED comparisons can form a cycle. Keep the winner
+		 * at the head so the next run can find the previous best.
+		 */
+		if (dmed_best) {
+			bgp_path_info_move_to_head(dest, dmed_best);
+			dmed_best->reason = dmed_reason;
+		}
+
 		new_select = bgp_dest_get_bgp_path_info(dest);
 		while (new_select && BGP_PATH_HOLDDOWN(new_select))
 			new_select = new_select->next;
