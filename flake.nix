@@ -206,12 +206,21 @@
           };
         };
         # One topotest as root in a microVM; FRR and the test from frr-lab-src.
-        topotestIsisFadLab = import ./nix/labs/topotest {
-          inherit pkgs microvmLib;
-          frr = frrLab;
-          src = frr-lab-src;
-          topotest = "isis_flex_algo_fad_size";
-        };
+        # bgp_deterministic_med only exists on the fork's perf/fix-dmed branch.
+        topotestLabs =
+          map
+            (
+              topotest:
+              import ./nix/labs/topotest {
+                inherit pkgs microvmLib topotest;
+                frr = frrLab;
+                src = frr-lab-src;
+              }
+            )
+            [
+              "isis_flex_algo_fad_size"
+              "bgp_deterministic_med"
+            ];
       in
       {
         packages = {
@@ -278,7 +287,7 @@
         apps = lib.optionalAttrs (system == "x86_64-linux") (
           isisFlexAlgoLab.apps
           // lib.concatMapAttrs (_: lab: lab.apps) newLabs
-          // topotestIsisFadLab.apps
+          // lib.foldl' (apps: lab: apps // lab.apps) { } topotestLabs
           // benchBgp.apps
           // benchEquiv.apps
           // {

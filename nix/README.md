@@ -129,8 +129,8 @@ goes under `~/.cache/frr-microvm/<lab>/`.
 
 `topotest-isis-flex-algo-fad-size` (one guest) runs the upstream topotest
 `isis_flex_algo_fad_size` as root, with FRR and the test both taken from
-`frr-lab-src`. The topotest to run is the `topotest` argument in
-`flake.nix`:
+`frr-lab-src`. The topotests are listed in `topotestLabs` in `flake.nix`;
+`test-topotest-bgp-deterministic-med` is the other one:
 
 ```sh
 nix run path:.#test-topotest-isis-flex-algo-fad-size --override-input frr-lab-src \
