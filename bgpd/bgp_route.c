@@ -316,8 +316,7 @@ struct bgp_dest *bgp_afi_node_get(struct bgp_table *table, afi_t afi,
 
 	assert(table);
 
-	if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-	    || (safi == SAFI_EVPN)) {
+	if (bgp_safi_has_rd_table(safi)) {
 		pdest = bgp_node_get(table, (struct prefix *)prd);
 
 		if (!bgp_dest_has_bgp_path_info_data(pdest))
@@ -332,8 +331,7 @@ struct bgp_dest *bgp_afi_node_get(struct bgp_table *table, afi_t afi,
 
 	dest = bgp_node_get(table, p);
 
-	if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-	    || (safi == SAFI_EVPN))
+	if (bgp_safi_has_rd_table(safi))
 		dest->pdest = pdest;
 
 	return dest;
@@ -349,8 +347,7 @@ struct bgp_dest *bgp_safi_node_lookup(struct bgp_table *table, safi_t safi,
 	if (!table)
 		return NULL;
 
-	if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-	    || (safi == SAFI_EVPN)) {
+	if (bgp_safi_has_rd_table(safi)) {
 		pdest = bgp_node_lookup(table, (struct prefix *)prd);
 		if (!pdest)
 			return NULL;
@@ -728,9 +725,11 @@ void bgp_path_info_add_with_caller(const char *name, struct bgp_dest *dest,
 	bgp_dest_lock_node(dest);
 	peer_lock(pi->peer); /* bgp_path_info peer reference */
 	bgp_dest_set_defer_flag(dest, false);
-	if (pi->peer)
-		pi->peer->stat_pfx_loc_rib++;
-	hook_call(bgp_snmp_update_stats, dest, pi, true);
+	if (pi->sub_type != BGP_ROUTE_SYNTHESIZED_DEFAULT) {
+		if (pi->peer)
+			pi->peer->stat_pfx_loc_rib++;
+		hook_call(bgp_snmp_update_stats, dest, pi, true);
+	}
 }
 
 /* Do the actual removal of info from RIB, for use by bgp_process
@@ -755,9 +754,11 @@ struct bgp_dest *bgp_path_info_reap(struct bgp_dest *dest,
 	if (table)
 		bgp_pi_hash_del(&table->pi_hash, pi);
 
-	if (pi->peer)
-		pi->peer->stat_pfx_loc_rib--;
-	hook_call(bgp_snmp_update_stats, dest, pi, false);
+	if (pi->sub_type != BGP_ROUTE_SYNTHESIZED_DEFAULT) {
+		if (pi->peer)
+			pi->peer->stat_pfx_loc_rib--;
+		hook_call(bgp_snmp_update_stats, dest, pi, false);
+	}
 
 	bgp_path_info_unlock(pi);
 	return bgp_dest_unlock_node(dest);
@@ -776,9 +777,11 @@ static struct bgp_dest *bgp_path_info_reap_unsorted(struct bgp_dest *dest,
 	if (table)
 		bgp_pi_hash_del(&table->pi_hash, pi);
 
-	if (pi->peer)
-		pi->peer->stat_pfx_loc_rib--;
-	hook_call(bgp_snmp_update_stats, dest, pi, false);
+	if (pi->sub_type != BGP_ROUTE_SYNTHESIZED_DEFAULT) {
+		if (pi->peer)
+			pi->peer->stat_pfx_loc_rib--;
+		hook_call(bgp_snmp_update_stats, dest, pi, false);
+	}
 	bgp_path_info_unlock(pi);
 
 	return bgp_dest_unlock_node(dest);
@@ -2482,24 +2485,6 @@ void bgp_attr_add_gshut_community(struct attr *attr)
 }
 
 
-/* Notify BGP Conditional advertisement scanner process. */
-void bgp_notify_conditional_adv_scanner(struct update_subgroup *subgrp)
-{
-	struct peer *peer = SUBGRP_PEER(subgrp);
-	afi_t afi = SUBGRP_AFI(subgrp);
-	safi_t safi = SUBGRP_SAFI(subgrp);
-	struct bgp_filter *filter = &peer->filter[afi][safi];
-
-	if (!ADVERTISE_MAP_NAME(filter))
-		return;
-
-	if (!peer_is_config_node(peer))
-		return;
-
-	peer->advmap_table_change = true;
-}
-
-
 void subgroup_announce_reset_nhop(uint8_t family, struct attr *attr)
 {
 	if (family == AF_INET) {
@@ -2513,9 +2498,8 @@ void subgroup_announce_reset_nhop(uint8_t family, struct attr *attr)
 }
 
 bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
-			     struct update_subgroup *subgrp,
-			     const struct prefix *p, struct attr *attr,
-			     struct attr *post_attr)
+			     struct update_subgroup *subgrp, const struct prefix *p,
+			     struct attr *attr)
 {
 	struct bgp_filter *filter;
 	struct peer *from;
@@ -2532,6 +2516,7 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 	bool nh_reset = false;
 	uint64_t cum_bw;
 	bool global_and_ll = false;
+	bool advmap_done = false;
 	uint8_t num_labels;
 	mpls_label_t labels[BGP_MAX_LABELS] = { MPLS_INVALID_LABEL };
 
@@ -2843,16 +2828,10 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 		}
 	}
 
-	/* For modify attribute, copy it to temporary structure.
-	 * post_attr comes from BGP conditional advertisements, where
-	 * attributes are already processed by advertise-map route-map,
-	 * and this needs to be saved instead of overwriting from the
-	 * path attributes.
+	/* Copy path attributes to a working structure for outbound
+	 * modification.
 	 */
-	if (post_attr)
-		bgp_attr_dup_into(attr, post_attr);
-	else
-		bgp_attr_dup_into(attr, piattr);
+	bgp_attr_dup_into(attr, piattr);
 
 	/* don't confuse inbound and outbound setting */
 	RESET_FLAG(attr->rmap_change_flags);
@@ -2965,37 +2944,57 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 	    bgp_otc_egress(peer, attr))
 		return false;
 
-	if (filter->advmap.update_type == UPDATE_TYPE_WITHDRAW &&
-	    filter->advmap.aname &&
-	    route_map_lookup_by_name(filter->advmap.aname)) {
+	/*
+	 * Conditional advertisement: evaluate advertise-map inline.
+	 * If the route matches the advertise-map:
+	 *   - condition met  -> use advmap attrs, skip outbound route-map
+	 *   - condition unmet -> suppress (return false)
+	 * If the route does not match the advertise-map, fall through to
+	 * the normal outbound route-map.
+	 */
+	if (filter->advmap.aname && filter->advmap.amap) {
 		struct bgp_path_info rmap_path = {0};
 		struct bgp_path_info_extra dummy_rmap_path_extra;
-		struct attr dummy_attr;
+		struct attr dummy_attr = { 0 };
 
 		bgp_attr_dup_into(&dummy_attr, attr);
 
-		/* Fill temp path_info */
-		prep_for_rmap_apply(&rmap_path, &dummy_rmap_path_extra, dest, pi, peer, NULL,
-				    &dummy_attr);
-
-		struct route_map *amap =
-			route_map_lookup_by_name(filter->advmap.aname);
-
-		ret = route_map_apply(amap, p, &rmap_path);
-
-		bgp_attr_flush(&dummy_attr);
-
-		/*
-		 * The conditional advertisement mode is Withdraw and this
-		 * prefix is a conditional prefix. Don't advertise it
+		/* Fill temp path_info.  Use pi->peer (the route's source peer)
+		 * so that "match peer" in the advertise-map matches the peer
+		 * from whom the route was learned, consistent with the original
+		 * behavior.  This differs from the outbound route-map below,
+		 * which uses the outbound peer.
 		 */
-		if (ret == RMAP_PERMITMATCH)
-			return false;
+		prep_for_rmap_apply(&rmap_path, &dummy_rmap_path_extra, dest, pi, pi->peer, NULL,
+				    &dummy_attr);
+		RESET_FLAG(dummy_attr.rmap_change_flags);
+
+		ret = route_map_apply(filter->advmap.amap, p, &rmap_path);
+
+		if (ret == RMAP_PERMITMATCH) {
+			if (filter->advmap.condition_met) {
+				/* Condition met: use advmap-modified attrs.
+				 * Release attr's current refs before taking
+				 * over dummy_attr's (which owns its own refs
+				 * via bgp_attr_dup_into above).
+				 */
+				bgp_attr_flush(attr);
+				*attr = dummy_attr;
+				advmap_done = true;
+			} else {
+				bgp_attr_flush(&dummy_attr);
+				if (bgp_debug_update(NULL, p, subgrp->update_group, 0))
+					zlog_debug("%pBP [Update:SEND] %pFX suppressed by advmap (condition unmet)",
+						   peer, p);
+				return false;
+			}
+		} else {
+			bgp_attr_flush(&dummy_attr);
+		}
 	}
 
 	/* Route map & unsuppress-map apply. */
-	if (!post_attr &&
-	    (ROUTE_MAP_OUT_NAME(filter) || bgp_path_suppressed(pi))) {
+	if (!advmap_done && (ROUTE_MAP_OUT_NAME(filter) || bgp_path_suppressed(pi))) {
 		struct bgp_path_info rmap_path = {0};
 		struct bgp_path_info_extra dummy_rmap_path_extra;
 		struct attr dummy_attr = {0};
@@ -3048,6 +3047,12 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 	}
 
 	if (safi == SAFI_MPLS_VPN) {
+		/* A VPN path imported from EVPN keeps the RD, the label and the
+		 * SID of the EVPN route: it is not a VPN route of this router.
+		 */
+		if (pi->extra && pi->extra->evpn && pi->extra->evpn->type5_originator)
+			return false;
+
 		if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_CONFIG_ENCAPSULATION_SRV6) &&
 		    !CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_CONFIG_ENCAPSULATION_MPLS) &&
 		    !bgp_attr_get_srv6_l3service(pi->attr) && !bgp_attr_get_srv6_vpn(pi->attr))
@@ -3293,8 +3298,7 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 	 * the most sense. However, don't modify if the link-bandwidth has
 	 * been explicitly set by user policy.
 	 */
-	struct attr *rmap_src_attr = post_attr ? post_attr : piattr;
-	bool link_bw_was_set = CHECK_FLAG(rmap_src_attr->rmap_change_flags, BATTR_RMAP_LINK_BW_SET);
+	bool link_bw_was_set = CHECK_FLAG(piattr->rmap_change_flags, BATTR_RMAP_LINK_BW_SET);
 
 	if (nh_reset && bgp_path_info_mpath_chkwtd(bgp, pi->net) == BGP_WECMP_BEHAVIOR_LINK_BW &&
 	    (cum_bw = bgp_path_info_mpath_cumbw(pi->net)) != 0 && !link_bw_was_set &&
@@ -4099,6 +4103,26 @@ void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 }
 
 /*
+ * Withdraw routes that failed FIB installation or lost to a better admin
+ * distance. The caller must first check bgp_check_advertise().
+ */
+static bool bgp_check_withdrawal(struct bgp *bgp, struct bgp_dest *dest, safi_t safi,
+				 struct bgp_path_info *selected)
+{
+	if (!bgp_fibupd_safi(safi) || !BGP_SUPPRESS_FIB_ENABLED(bgp))
+		return false;
+
+	/* Paths not sent to zebra for installation do not need a FIB result. */
+	if (selected && !bgp_zebra_announce_eligible(selected))
+		return false;
+
+	if (CHECK_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED))
+		return false;
+
+	return true;
+}
+
+/*
  * A new route/change in bestpath of an existing route. Evaluate the path
  * for advertisement to the subgroup. Returns true if the path is advertised.
  */
@@ -4138,13 +4162,12 @@ bool subgroup_process_announce_selected(struct update_subgroup *subgrp,
 	advertise = bgp_check_advertise(bgp, dest, safi);
 
 	if (selected) {
-		if (subgroup_announce_check(dest, selected, subgrp, p, pattr,
-					    NULL)) {
+		if (subgroup_announce_check(dest, selected, subgrp, p, pattr)) {
 			/* Route is selected, if the route is already installed
 			 * in FIB, then it is advertised
 			 */
 			if (advertise) {
-				if (!bgp_check_withdrawal(bgp, dest, safi)) {
+				if (!bgp_check_withdrawal(bgp, dest, safi, selected)) {
 					if (!bgp_adj_out_set_subgroup(dest,
 								      subgrp,
 								      pattr,
@@ -4253,6 +4276,11 @@ static void bgp_process_evpn_route_injection(struct bgp *bgp, afi_t afi,
 
 	if ((afi != AFI_IP && afi != AFI_IP6) || (safi != SAFI_UNICAST && safi != SAFI_MPLS_VPN))
 		return;
+
+	if (safi == SAFI_UNICAST && bgp->inst_type == BGP_INSTANCE_TYPE_VRF && !bgp->l3vni) {
+		bgp_evpn_reoriginate_vpn_route(bgp, afi, dest, new_select, old_select);
+		return;
+	}
 
 	if (!advertise_type5_routes_bestpath(bgp, afi, safi))
 		return;
@@ -4654,17 +4682,8 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 	UNSET_FLAG(dest->flags, BGP_NODE_PROCESS_CLEAR);
 
 	/* bestpath has changed; bump version */
-	if (old_select || new_select) {
+	if (old_select || new_select)
 		bgp_bump_version(dest);
-
-		if (!event_is_scheduled(bgp->t_rmap_def_originate_eval) &&
-		    bgp->rmap_def_originate_eval_timer)
-			event_add_timer(
-				bm->master,
-				update_group_refresh_default_originate_route_map,
-				bgp, bgp->rmap_def_originate_eval_timer,
-				&bgp->t_rmap_def_originate_eval);
-	}
 
 	/* TODO BMP insert rib update hook */
 	if (old_select)
@@ -5588,6 +5607,20 @@ static void bgp_process_internal(struct bgp *bgp, struct bgp_dest *dest,
 	int ret;
 
 	/*
+	 * Any path change — not just a bestpath change — may affect the
+	 * default-originate route-map condition.  Arm the timer here, at the
+	 * point where a path change is registered for processing, so that every
+	 * table modification (peer update, redistribution, network command,
+	 * aggregate, NHT, etc.) triggers re-evaluation regardless of which path
+	 * bgp_process_main_one() ultimately takes.
+	 */
+	if (!event_is_scheduled(bgp->t_rmap_def_originate_eval) &&
+	    bgp->rmap_def_originate_eval_timer)
+		event_add_timer(bm->master, update_group_refresh_default_originate_route_map, bgp,
+				bgp->rmap_def_originate_eval_timer,
+				&bgp->t_rmap_def_originate_eval);
+
+	/*
 	 * Indicate that *this* pi is in an unsorted
 	 * situation, even if the node is already
 	 * scheduled.
@@ -6211,6 +6244,47 @@ void bgp_update_check_valid_flags(struct bgp *bgp, struct peer *peer, struct bgp
 	}
 }
 
+/* Mark the path as UPA if its attribute has a UPA Extended Community */
+static void bgp_upa_path_flags_set(struct bgp_path_info *pi, struct peer *peer,
+				   const struct prefix *p, afi_t afi, safi_t orig_safi)
+{
+	struct ecommunity *ecom = bgp_attr_get_ecommunity(pi->attr);
+
+	UNSET_FLAG(pi->flags, BGP_PATH_UPA | BGP_PATH_UPA_DROP);
+	if (!ecom)
+		return;
+
+	/* Search for UPA ExtCom and extract D-bit in single pass */
+	for (uint32_t idx = 0; idx < ecom->size; idx++) {
+		uint8_t *ptr = ecom->val + (idx * ecom->unit_size);
+		struct in_addr rid;
+
+		if (ptr[0] != ECOMMUNITY_ENCODE_OPAQUE || ptr[1] != ECOMMUNITY_OPAQUE_SUBTYPE_UPA)
+			continue;
+
+		/* A UPA ExtCom must carry a valid (non-zero)
+		 * originator Router-ID; ignore it otherwise.
+		 */
+		memcpy(&rid.s_addr, &ptr[BGP_UPA_EXTCOM_OFF_ROUTER_ID], sizeof(rid.s_addr));
+		if (rid.s_addr == INADDR_ANY) {
+			if (BGP_DEBUG(upa, UPA))
+				zlog_debug("%s: ignoring UPA ExtCom with zero Router-ID for %pFX from %pBP",
+					   __func__, p, peer);
+			continue;
+		}
+
+		SET_FLAG(pi->flags, BGP_PATH_UPA);
+		if (CHECK_FLAG(ptr[BGP_UPA_EXTCOM_OFF_FLAGS], BGP_UPA_FLAG_DROP)) {
+			if (CHECK_FLAG(peer->af_flags[afi][orig_safi], PEER_FLAG_UPA))
+				SET_FLAG(pi->flags, BGP_PATH_UPA_DROP);
+			else if (BGP_DEBUG(upa, UPA))
+				zlog_debug("%s: not honoring UPA D-bit for %pFX from %pBP (neighbor UPA not enabled)",
+					   __func__, p, peer);
+		}
+		break;
+	}
+}
+
 void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 		struct attr *attr, afi_t afi, safi_t safi, int type,
 		int sub_type, struct prefix_rd *prd, mpls_label_t *label,
@@ -6229,12 +6303,14 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 	const char *reason;
 	char pfx_buf[BGP_PRD_PATH_STRLEN];
 	bool force_evpn_import = false, force_evpn_export = false;
+	bool newly_damped = false;
 	safi_t orig_safi = safi;
 	struct bgp_labels bgp_labels = {};
 	struct bgp_path_info_extra rmap_extra = {};
 	struct bgp_path_info rmap_bpi = { .extra = &rmap_extra };
 	struct bgp_route_evpn *p_evpn = evpn;
 	uint8_t i;
+	bool was_zebra_eligible;
 
 	if (frrtrace_enabled(frr_bgp, process_update)) {
 		char pfxprint[PREFIX2STR_BUFFER] = { 0 };
@@ -6821,13 +6897,15 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 		bgp_path_info_set_flag(dest, pi, BGP_PATH_ATTR_CHANGED);
 
 		/* Update bgp route dampening information.  */
-		if (get_active_bdc_from_pi(pi, afi, safi) &&
+		if (!soft_reconfig && get_active_bdc_from_pi(pi, afi, safi) &&
 		    peer->sort == BGP_PEER_EBGP) {
 			/* This is implicit withdraw so we should update
 			 * dampening information.
 			 */
-			if (!CHECK_FLAG(pi->flags, BGP_PATH_HISTORY))
-				bgp_damp_withdraw(pi, dest, afi, safi, 1);
+			if (!CHECK_FLAG(pi->flags, BGP_PATH_HISTORY) &&
+			    bgp_damp_withdraw(pi, dest, afi, safi, 1) == BGP_DAMP_USED &&
+			    CHECK_FLAG(pi->flags, BGP_PATH_DAMPED))
+				newly_damped = true;
 		}
 #ifdef ENABLE_BGP_VNC
 		if (safi == SAFI_MPLS_VPN) {
@@ -6918,6 +6996,16 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 		bgp_attr_unintern_clear_reuse(attr, &pi->attr);
 		pi->attr = attr_new;
 
+		/* bgp_process() only sees the new UPA flags: a selected path
+		 * that is no longer eligible for zebra is withdrawn here.
+		 */
+		was_zebra_eligible = bgp_zebra_announce_eligible(pi);
+		bgp_upa_path_flags_set(pi, peer, p, afi, orig_safi);
+		if (was_zebra_eligible && !bgp_zebra_announce_eligible(pi) &&
+		    CHECK_FLAG(pi->flags, BGP_PATH_SELECTED) && bgp_fibupd_safi(safi) &&
+		    bgp->inst_type != BGP_INSTANCE_TYPE_VIEW && !bgp_option_check(BGP_OPT_NO_FIB))
+			bgp_zebra_route_install(dest, pi, bgp, false, NULL, false);
+
 		/* Update MPLS label */
 		if (!bgp_path_info_labels_same(pi, &bgp_labels.label[0],
 					       bgp_labels.num_labels)) {
@@ -6998,6 +7086,12 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 					reason = "maximum-prefix overflow";
 					goto filtered;
 				}
+
+				bgp_update_check_valid_flags(bgp, peer, dest, p, afi, safi, pi,
+							     attr_new, bgp_nht_param_prefix,
+							     accept_own);
+				if (newly_damped)
+					bgp_process(bgp, dest, pi, afi, safi);
 
 				bgp_dest_unlock_node(dest);
 				if (p_evpn)
@@ -7121,44 +7215,7 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 	/* Make new BGP info. */
 	new = info_make(type, sub_type, 0, peer, attr_new, dest);
 
-	/* Mark as UPA if route has UPA Extended Community */
-	{
-		struct ecommunity *ecom = bgp_attr_get_ecommunity(attr_new);
-
-		if (ecom) {
-			/* Search for UPA ExtCom and extract D-bit in single pass */
-			for (uint32_t idx = 0; idx < ecom->size; idx++) {
-				uint8_t *ptr = ecom->val + (idx * ecom->unit_size);
-				struct in_addr rid;
-
-				if (ptr[0] != ECOMMUNITY_ENCODE_OPAQUE ||
-				    ptr[1] != ECOMMUNITY_OPAQUE_SUBTYPE_UPA)
-					continue;
-
-				/* A UPA ExtCom must carry a valid (non-zero)
-				 * originator Router-ID; ignore it otherwise.
-				 */
-				memcpy(&rid.s_addr, &ptr[BGP_UPA_EXTCOM_OFF_ROUTER_ID],
-				       sizeof(rid.s_addr));
-				if (rid.s_addr == INADDR_ANY) {
-					if (BGP_DEBUG(upa, UPA))
-						zlog_debug("%s: ignoring UPA ExtCom with zero Router-ID for %pFX from %pBP",
-							   __func__, p, peer);
-					continue;
-				}
-
-				SET_FLAG(new->flags, BGP_PATH_UPA);
-				if (CHECK_FLAG(ptr[BGP_UPA_EXTCOM_OFF_FLAGS], BGP_UPA_FLAG_DROP)) {
-					if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_UPA))
-						SET_FLAG(new->flags, BGP_PATH_UPA_DROP);
-					else if (BGP_DEBUG(upa, UPA))
-						zlog_debug("%s: not honoring UPA D-bit for %pFX from %pBP (neighbor UPA not enabled)",
-							   __func__, p, peer);
-				}
-				break;
-			}
-		}
-	}
+	bgp_upa_path_flags_set(new, peer, p, afi, orig_safi);
 
 	/* Update MPLS label */
 	if (bgp_labels.num_labels) {
@@ -7492,9 +7549,6 @@ static void bgp_announce_route_timer_expired(struct event *t)
 		return;
 
 	peer_af_announce_route(paf, 1);
-
-	/* Notify BGP conditional advertisement scanner percess */
-	peer->advmap_config_change[paf->afi][paf->safi] = true;
 }
 
 /*
@@ -8665,7 +8719,7 @@ void bgp_clear_stale_route(struct peer *peer, afi_t afi, safi_t safi)
 	struct bgp_path_info *pi, *next;
 	struct bgp_table *table;
 
-	if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN) {
+	if (bgp_safi_has_rd_table(safi)) {
 		for (dest = bgp_table_top(peer->bgp->rib[afi][safi]); dest;
 		     dest = bgp_route_next(dest)) {
 			struct bgp_dest *rm;
@@ -8757,7 +8811,7 @@ void bgp_set_stale_route(struct peer *peer, afi_t afi, safi_t safi)
 	struct bgp_path_info *pi;
 	struct bgp_table *table;
 
-	if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN) {
+	if (bgp_safi_has_rd_table(safi)) {
 		for (dest = bgp_table_top(peer->bgp->rib[afi][safi]); dest;
 		     dest = bgp_route_next(dest)) {
 			table = bgp_dest_get_bgp_table_info(dest);
@@ -9167,8 +9221,7 @@ void bgp_static_update(struct bgp *bgp, const struct prefix *p,
 
 	assert(bgp_static);
 
-	if ((safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN) &&
-	    bgp_static->label != MPLS_INVALID_LABEL)
+	if (bgp_safi_has_rd_table(safi) && bgp_static->label != MPLS_INVALID_LABEL)
 		num_labels = 1;
 
 	dest = bgp_afi_node_get(bgp->rib[afi][safi], afi, safi, p,
@@ -9195,7 +9248,7 @@ void bgp_static_update(struct bgp *bgp, const struct prefix *p,
 		bgp_attr_set(&attr, BGP_ATTR_PREFIX_SID);
 	}
 
-	if (safi == SAFI_EVPN || safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP) {
+	if (bgp_safi_has_rd_table(safi)) {
 		if (afi == AFI_IP) {
 			/* TODO -- no support for V6 nexthop yet */
 			attr.mp_nexthop_global_in = bgp_static->igpnexthop;
@@ -9342,8 +9395,7 @@ void bgp_static_update(struct bgp *bgp, const struct prefix *p,
 				vpn_leak_to_vrf_update(bgp, pi, &bgp_static->prd, NULL);
 			}
 #ifdef ENABLE_BGP_VNC
-			if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP ||
-			    safi == SAFI_EVPN)
+			if (bgp_safi_has_rd_table(safi))
 				rfapiProcessUpdate(pi->peer, NULL, p,
 						   &bgp_static->prd, pi->attr,
 						   afi, safi, pi->type,
@@ -9372,7 +9424,7 @@ void bgp_static_update(struct bgp *bgp, const struct prefix *p,
 	new = info_make(ZEBRA_ROUTE_BGP, BGP_ROUTE_STATIC, 0, bgp->peer_self,
 			attr_new, dest);
 
-	if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN) {
+	if (bgp_safi_has_rd_table(safi)) {
 		SET_FLAG(new->flags, BGP_PATH_VALID);
 		bgp_path_info_extra_get(new);
 		if (num_labels) {
@@ -9417,7 +9469,7 @@ void bgp_static_update(struct bgp *bgp, const struct prefix *p,
 	bgp_ls_originate_bgp_prefix(bgp, afi, safi, dest, new);
 
 #ifdef ENABLE_BGP_VNC
-	if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN)
+	if (bgp_safi_has_rd_table(safi))
 		rfapiProcessUpdate(new->peer, NULL, p, &bgp_static->prd,
 				   new->attr, afi, safi, new->type,
 				   new->sub_type, &label);
@@ -9754,8 +9806,7 @@ void bgp_static_add(struct bgp *bgp)
 			if (!bgp_dest_has_bgp_path_info_data(dest))
 				continue;
 
-			if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-			    || (safi == SAFI_EVPN)) {
+			if (bgp_safi_has_rd_table(safi)) {
 				table = bgp_dest_get_bgp_table_info(dest);
 
 				for (rm = bgp_table_top(table); rm;
@@ -9797,8 +9848,7 @@ void bgp_static_delete(struct bgp *bgp)
 			if (!bgp_dest_has_bgp_path_info_data(dest))
 				continue;
 
-			if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-			    || (safi == SAFI_EVPN)) {
+			if (bgp_safi_has_rd_table(safi)) {
 				table = bgp_dest_get_bgp_table_info(dest);
 
 				for (rm = bgp_table_top(table); rm;
@@ -9857,8 +9907,7 @@ void bgp_static_redo_import_check(struct bgp *bgp)
 			if (!bgp_dest_has_bgp_path_info_data(dest))
 				continue;
 
-			if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-			    || (safi == SAFI_EVPN)) {
+			if (bgp_safi_has_rd_table(safi)) {
 				table = bgp_dest_get_bgp_table_info(dest);
 
 				for (rm = bgp_table_top(table); rm;
@@ -10243,6 +10292,9 @@ static bool bgp_upa_originate_single(struct bgp *bgp, struct bgp_dest *dest,
 	bgp_attr_flush(&attr);
 
 	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
+		if (CHECK_FLAG(pi->flags, BGP_PATH_REMOVED))
+			continue;
+
 		if (pi->peer == bgp->peer_self && pi->type == ZEBRA_ROUTE_BGP &&
 		    bgp_upa_has_extcomm(pi)) {
 			if (attrhash_cmp(pi->attr, new_attr)) {
@@ -10277,6 +10329,9 @@ static bool bgp_upa_withdraw_single(struct bgp *bgp, struct bgp_dest *dest, afi_
 	const struct prefix *dest_p = bgp_dest_get_prefix(dest);
 
 	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
+		if (CHECK_FLAG(pi->flags, BGP_PATH_REMOVED))
+			continue;
+
 		if (pi->peer == bgp->peer_self && pi->type == ZEBRA_ROUTE_BGP &&
 		    bgp_upa_has_extcomm(pi)) {
 			bgp_path_info_mark_for_delete(dest, pi);
@@ -10800,6 +10855,17 @@ static void bgp_aggregate_install(
 			bgp_process(bgp, dest, pi, afi, safi);
 			if (debug)
 				zlog_debug("  aggregate %pFX: existing, removed", p);
+			/*
+			 * The old path was exported to the VPN table and to the
+			 * EVPN table. Withdraw these routes. If not, they stay
+			 * when the new path is exported below.
+			 */
+			if (safi == SAFI_UNICAST && (bgp->inst_type == BGP_INSTANCE_TYPE_VRF ||
+						     bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT))
+				vpn_leak_from_vrf_withdraw(bgp_get_default(), bgp, pi);
+			if (advertise_type5_routes_multipath(bgp, afi, safi) &&
+			    is_route_injectable_into_evpn(bgp, afi, safi, pi))
+				bgp_evpn_unexport_type5_route(bgp, dest, pi, afi, safi);
 		}
 
 
@@ -11735,6 +11801,105 @@ void bgp_aggregate_decrement(struct bgp *bgp, const struct prefix *p,
 	bgp_aggregate_adjust_count(bgp, p, del, afi, safi, false);
 }
 
+/*
+ * The router-id has changed. Install the aggregate routes again.
+ *
+ * An aggregate route has the router-id in its AGGREGATOR attribute. It is set
+ * when the route is installed, see bgp_attr_aggregate_intern().
+ *
+ * Call this function after the RDs are updated. An aggregate route is exported
+ * when it is installed, and the RD can come from the router-id. If the RD is
+ * not updated yet, the route is exported with the old RD.
+ */
+void bgp_aggregate_router_id_update(struct bgp *bgp)
+{
+	struct bgp_aggregate *aggregate;
+	struct bgp_dest *aggr_dest, *dest;
+	struct bgp_path_info *pi;
+	const struct prefix *p;
+	struct aspath *aspath;
+	struct community *community;
+	struct ecommunity *ecommunity;
+	struct lcommunity *lcommunity;
+	uint8_t origin, atomic_aggregate;
+	afi_t afi;
+	safi_t safi;
+
+	if (CHECK_FLAG(bgp->flags, BGP_FLAG_DELETE_IN_PROGRESS) || !bgp->peer_self)
+		return;
+
+	FOREACH_AFI_SAFI (afi, safi) {
+		if (!bgp->aggregate[afi][safi] || !bgp->rib[afi][safi])
+			continue;
+
+		for (aggr_dest = bgp_table_top(bgp->aggregate[afi][safi]); aggr_dest;
+		     aggr_dest = bgp_route_next(aggr_dest)) {
+			aggregate = bgp_dest_get_bgp_aggregate_info(aggr_dest);
+			if (!aggregate)
+				continue;
+
+			p = bgp_dest_get_prefix(aggr_dest);
+
+			/*
+			 * Skip an aggregate route that is not installed. A path
+			 * with BGP_PATH_REMOVED waits for its delete: it is not
+			 * installed.
+			 */
+			dest = bgp_node_lookup(bgp->rib[afi][safi], p);
+			if (!dest)
+				continue;
+
+			for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next)
+				if (pi->peer == bgp->peer_self && pi->type == ZEBRA_ROUTE_BGP &&
+				    pi->sub_type == BGP_ROUTE_AGGREGATE &&
+				    !CHECK_FLAG(pi->flags, BGP_PATH_REMOVED))
+					break;
+
+			atomic_aggregate = 0;
+			if (pi && bgp_attr_exists(pi->attr, BGP_ATTR_ATOMIC_AGGREGATE))
+				atomic_aggregate = 1;
+
+			bgp_dest_unlock_node(dest);
+			if (!pi)
+				continue;
+
+			/*
+			 * The routes inside the aggregate did not change. Use the
+			 * values that the aggregate already has.
+			 */
+			origin = BGP_ORIGIN_IGP;
+			if (aggregate->incomplete_origin_count > 0)
+				origin = BGP_ORIGIN_INCOMPLETE;
+			else if (aggregate->egp_origin_count > 0)
+				origin = BGP_ORIGIN_EGP;
+
+			if (aggregate->origin != BGP_ORIGIN_UNSPECIFIED)
+				origin = aggregate->origin;
+
+			aspath = NULL;
+			community = NULL;
+			ecommunity = NULL;
+			lcommunity = NULL;
+			if (aggregate->as_set) {
+				if (aggregate->aspath)
+					aspath = aspath_dup(aggregate->aspath);
+
+				if (aggregate->community)
+					community = community_dup(aggregate->community);
+
+				if (aggregate->ecommunity)
+					ecommunity = ecommunity_dup(aggregate->ecommunity);
+
+				if (aggregate->lcommunity)
+					lcommunity = lcommunity_dup(aggregate->lcommunity);
+			}
+
+			bgp_aggregate_install(bgp, afi, safi, p, origin, aspath, community,
+					      ecommunity, lcommunity, atomic_aggregate, aggregate);
+		}
+	}
+}
+
 /* Aggregate route attribute. */
 #define AGGREGATE_SUMMARY_ONLY 1
 #define AGGREGATE_AS_SET       1
@@ -11876,7 +12041,6 @@ static int bgp_aggregate_set(struct vty *vty, const char *prefix_str, afi_t afi,
 	struct prefix p;
 	struct bgp_dest *dest;
 	struct bgp_aggregate *aggregate;
-	bool old_upa_enabled = false;
 
 	if (suppress_map && summary_only) {
 		vty_out(vty,
@@ -11904,8 +12068,6 @@ static int bgp_aggregate_set(struct vty *vty, const char *prefix_str, afi_t afi,
 	aggregate = bgp_dest_get_bgp_aggregate_info(dest);
 
 	if (aggregate) {
-		old_upa_enabled = aggregate->upa_enabled;
-
 		/* Check for duplicate configs */
 		if (bgp_aggregate_cmp_params(aggregate, rmap, summary_only, as_set, origin,
 					     match_med, suppress_map, upa_enabled, upa_drop,
@@ -11996,19 +12158,12 @@ static int bgp_aggregate_set(struct vty *vty, const char *prefix_str, afi_t afi,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	/* Handle UPA origination/withdrawal based on configuration change */
-	if (upa_enabled && !old_upa_enabled) {
-		/* UPA was just enabled - originate for existing unreachable prefixes */
+	/* A replaced aggregate had its UPA routes withdrawn when it was deleted */
+	if (upa_enabled) {
 		if (BGP_DEBUG(upa, UPA))
 			zlog_debug("%s: UPA enabled on aggregate %pFX, originating UPA routes",
 				   __func__, &p);
 		bgp_upa_originate_all(bgp, &p, afi, safi, aggregate);
-	} else if (!upa_enabled && old_upa_enabled) {
-		/* UPA was just disabled - withdraw all active UPA routes */
-		if (BGP_DEBUG(upa, UPA))
-			zlog_debug("%s: UPA disabled on aggregate %pFX, withdrawing UPA routes",
-				   __func__, &p);
-		bgp_upa_withdraw_all(bgp, &p, afi, safi);
 	}
 
 	return CMD_SUCCESS;
@@ -13403,19 +13558,15 @@ void route_vty_out_tmp(struct vty *vty, struct bgp *bgp, struct bgp_dest *dest,
 			/* Skip nexthop display for SAFI_UNREACH */
 		} else {
 			if (p->family == AF_INET &&
-			    (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP ||
-			     safi == SAFI_EVPN ||
-			     !BGP_ATTR_MP_NEXTHOP_LEN_IP6(attr))) {
-				if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP
-				    || safi == SAFI_EVPN)
+			    (bgp_safi_has_rd_table(safi) || !BGP_ATTR_MP_NEXTHOP_LEN_IP6(attr))) {
+				if (bgp_safi_has_rd_table(safi))
 					vty_out(vty, "%-16pI4",
 						&attr->mp_nexthop_global_in);
 				else if (wide)
 					vty_out(vty, "%-41pI4", &attr->nexthop);
 				else
 					vty_out(vty, "%-16pI4", &attr->nexthop);
-			} else if (p->family == AF_INET6 ||
-				   BGP_ATTR_MP_NEXTHOP_LEN_IP6(attr)) {
+			} else if (p->family == AF_INET6 || BGP_ATTR_MP_NEXTHOP_LEN_IP6(attr)) {
 				len = vty_out(vty, "%pI6",
 					      &attr->mp_nexthop_global);
 				len = wide ? (41 - len) : (16 - len);
@@ -13502,8 +13653,7 @@ void route_vty_out_tag(struct vty *vty, const struct prefix *p,
 	} else if (((p->family == AF_INET) && ((safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP))) ||
 		   (safi == SAFI_EVPN && !BGP_ATTR_MP_NEXTHOP_LEN_IP6(attr)) ||
 		   (!BGP_ATTR_MP_NEXTHOP_LEN_IP6(attr))) {
-		if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP
-		    || safi == SAFI_EVPN) {
+		if (bgp_safi_has_rd_table(safi)) {
 			if (json)
 				json_object_string_addf(
 					json_out, "mpNexthopGlobalIn", "%pI4",
@@ -14302,8 +14452,7 @@ void route_vty_out_detail(struct vty *vty, struct bgp *bgp, struct bgp_dest *bn,
 
 	if ((p->family == AF_INET || p->family == AF_ETHERNET || p->family == AF_EVPN) &&
 	    (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || !BGP_ATTR_MP_NEXTHOP_LEN_IP6(attr))) {
-		if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP
-		    || safi == SAFI_EVPN) {
+		if (bgp_safi_has_rd_table(safi)) {
 			if (json_paths) {
 				json_object_string_addf(
 					json_nexthop_global, "ip", "%pI4",
@@ -18596,10 +18745,7 @@ static void show_adj_route(struct vty *vty, struct peer *peer, struct bgp_table 
 	bool detail = CHECK_FLAG(show_flags, BGP_SHOW_OPT_ROUTES_DETAIL);
 	bool use_json = CHECK_FLAG(show_flags, BGP_SHOW_OPT_JSON);
 	bool wide = CHECK_FLAG(show_flags, BGP_SHOW_OPT_WIDE);
-	bool show_rd = ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-			|| (safi == SAFI_EVPN))
-			       ? true
-			       : false;
+	bool show_rd = bgp_safi_has_rd_table(safi);
 	int display = 0;
 	json_object *json_net = NULL;
 
@@ -18618,17 +18764,35 @@ static void show_adj_route(struct vty *vty, struct peer *peer, struct bgp_table 
 		if (is_default_prefix(match) && type == bgp_show_adj_route_advertised &&
 		    CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_DEFAULT_ORIGINATE)) {
 			subgrp = peer_subgroup(peer, afi, safi);
-			if (subgrp && subgrp->default_originate_attr) {
-				struct bgp_dest fake_dest = {};
+			struct attr *adj_attr = subgrp ? bgp_default_originate_adj_attr(subgrp)
+						       : NULL;
 
+			if (adj_attr) {
+				struct bgp_dest *synth_dest = bgp_default_originate_dest(bgp, afi,
+											 safi);
+				struct attr attr_copy;
+
+				bgp_attr_dup_into(&attr_copy, adj_attr);
+				ret = bgp_output_modifier(peer, match, &attr_copy, afi, safi,
+							  rmap_name);
+				if (ret == RMAP_DENY) {
+					(*filtered_count)++;
+					bgp_attr_flush(&attr_copy);
+					return;
+				}
 				if (!use_json)
 					show_adj_route_header(vty, peer, table, header1, header2,
 							      json, wide, detail);
-				route_vty_out_tmp(vty, bgp, &fake_dest, match,
-						  subgrp->default_originate_attr, safi, use_json,
-						  json_ar, wide);
+				if (use_json)
+					json_net = json_object_new_object();
+				bgp_show_path_info(NULL, synth_dest, vty, bgp, afi, safi, json_net,
+						   BGP_PATH_SHOW_ALL, &display,
+						   RPKI_NOT_BEING_USED, &attr_copy, show_flags);
+				if (use_json)
+					json_object_object_addf(json_ar, json_net, "%pFX", match);
 				(*output_count)++;
 				(*paths_count)++;
+				bgp_attr_flush(&attr_copy);
 			}
 			return;
 		}
@@ -18720,32 +18884,54 @@ static void show_adj_route(struct vty *vty, struct peer *peer, struct bgp_table 
 
 
 	subgrp = peer_subgroup(peer, afi, safi);
+	struct attr *adj_attr = subgrp ? bgp_default_originate_adj_attr(subgrp) : NULL;
 
-	if (type == bgp_show_adj_route_advertised && subgrp && subgrp->default_originate_attr) {
-		struct prefix default_p = { 0 };
-		struct bgp_dest fake_dest = {};
+	if (type == bgp_show_adj_route_advertised && adj_attr) {
+		struct bgp_dest *synth_dest = bgp_default_originate_dest(bgp, afi, safi);
+		const struct prefix *synth_p = synth_dest ? bgp_dest_get_prefix(synth_dest) : NULL;
+		struct attr attr_copy;
 
-		show_adj_route_header(vty, peer, table, header1, header2, json, wide, detail);
+		bgp_attr_dup_into(&attr_copy, adj_attr);
+		ret = synth_p ? bgp_output_modifier(peer, synth_p, &attr_copy, afi, safi, rmap_name)
+			      : RMAP_PERMITMATCH;
 
-		if (!use_json)
-			vty_out(vty, "Originating default network %s\n\n",
-				(afi == AFI_IP) ? "0.0.0.0/0" : "::/0");
+		if (ret != RMAP_DENY) {
+			show_adj_route_header(vty, peer, table, header1, header2, json, wide,
+					      detail);
 
-		/*
-		 * Display the synthesized default route with attributes.
-		 * 0.0.0.0/0 (or ::/0) is not in the BGP table when
-		 * default-originate is active, so it won't appear in the
-		 * adj-out walk below.  Show it here using the attribute
-		 * saved in the subgroup when the route was originated.
-		 */
-		default_p.family = afi2family(afi);
-		default_p.prefixlen = 0;
+			if (!use_json)
+				vty_out(vty, "Originating default network %s\n\n",
+					(afi == AFI_IP) ? "0.0.0.0/0" : "::/0");
 
-		route_vty_out_tmp(vty, bgp, &fake_dest, &default_p, subgrp->default_originate_attr,
-				  safi, use_json, json_ar, wide);
-		(*output_count)++;
-		(*paths_count)++;
-		*header1 = 0;
+			/*
+			 * Display the synthesized default route with attributes.
+			 * The real bgp_dest from the private table enables both
+			 * detail mode (via bgp_show_path_info) and route-map
+			 * filter support (via bgp_output_modifier above).
+			 */
+			if (synth_dest) {
+				if (detail) {
+					if (use_json)
+						json_net = json_object_new_object();
+					bgp_show_path_info(NULL, synth_dest, vty, bgp, afi, safi,
+							   json_net, BGP_PATH_SHOW_ALL, &display,
+							   RPKI_NOT_BEING_USED, &attr_copy,
+							   show_flags);
+					if (use_json)
+						json_object_object_addf(json_ar, json_net, "%pFX",
+									synth_p);
+				} else {
+					route_vty_out_tmp(vty, bgp, synth_dest, synth_p, &attr_copy,
+							  safi, use_json, json_ar, wide);
+				}
+			}
+			(*output_count)++;
+			(*paths_count)++;
+			*header1 = 0;
+		} else {
+			(*filtered_count)++;
+		}
+		bgp_attr_flush(&attr_copy);
 	}
 
 	for (dest = bgp_table_top(table); dest; dest = bgp_route_next(dest)) {
@@ -18760,9 +18946,7 @@ static void show_adj_route(struct vty *vty, struct peer *peer, struct bgp_table 
 						      header2, json, wide,
 						      detail);
 
-				if ((safi == SAFI_MPLS_VPN)
-				    || (safi == SAFI_ENCAP)
-				    || (safi == SAFI_EVPN)) {
+				if (bgp_safi_has_rd_table(safi)) {
 					if (use_json)
 						json_object_string_add(
 							json_ar, "rd", rd_str);
@@ -18868,8 +19052,7 @@ static void show_adj_route(struct vty *vty, struct peer *peer, struct bgp_table 
 						continue;
 					}
 
-					if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP) ||
-					    (safi == SAFI_EVPN)) {
+					if (bgp_safi_has_rd_table(safi)) {
 						if (use_json)
 							json_object_string_add(json_ar, "rd",
 									       rd_str);
@@ -19247,7 +19430,7 @@ static int peer_adj_routes(struct vty *vty, struct peer *peer, afi_t afi, safi_t
 				vty_out(vty, ",\"defaultLocPrf\":%u", bgp->default_local_pref);
 				vty_out(vty, ",\"localAS\":%u", bgp->as);
 				if (type == bgp_show_adj_route_advertised && subgrp &&
-				    subgrp->default_originate_attr)
+				    bgp_default_originate_adj_attr(subgrp))
 					vty_out(vty, ",\"bgpOriginatingDefaultNetwork\":\"%s\"",
 						(afi == AFI_IP) ? "0.0.0.0/0" : "::/0");
 			}
@@ -19260,9 +19443,7 @@ static int peer_adj_routes(struct vty *vty, struct peer *peer, afi_t afi, safi_t
 		}
 	}
 
-	if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-	    || (safi == SAFI_EVPN)) {
-
+	if (bgp_safi_has_rd_table(safi)) {
 		struct bgp_dest *dest;
 
 		for (dest = bgp_table_top(table); dest;
@@ -19312,9 +19493,12 @@ static int peer_adj_routes(struct vty *vty, struct peer *peer, afi_t afi, safi_t
 			paths_count += paths_count_per_rd;
 			filtered_count += filtered_count_per_rd;
 		}
-		if (json_ar &&
-		    (type == bgp_show_adj_route_advertised || type == bgp_show_adj_route_received))
+		if (use_json && (type == bgp_show_adj_route_advertised ||
+				 type == bgp_show_adj_route_received)) {
 			json_object_free(json_ar);
+			if (first)
+				vty_out(vty, "{}");
+		}
 		if (first == false && json_routes)
 			vty_out(vty, "}");
 	} else {
@@ -20298,8 +20482,7 @@ static int bgp_clear_damp_route(struct vty *vty, const char *view_name,
 		return CMD_WARNING;
 	}
 
-	if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-	    || (safi == SAFI_EVPN)) {
+	if (bgp_safi_has_rd_table(safi)) {
 		for (dest = bgp_table_top(bgp->rib[AFI_IP][safi]); dest;
 		     dest = bgp_route_next(dest)) {
 			const struct prefix *dest_p = bgp_dest_get_prefix(dest);
@@ -20382,7 +20565,13 @@ DEFUN (clear_ip_bgp_dampening,
        BGP_STR
        "Clear route flap dampening information\n")
 {
-	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	struct bgp *bgp = bgp_get_default();
+
+	if (bgp == NULL) {
+		vty_out(vty, "%% No BGP process is configured\n");
+		return CMD_WARNING;
+	}
+
 	bgp_damp_info_clean(bgp, &bgp->damp[AFI_IP][SAFI_UNICAST], AFI_IP,
 			    SAFI_UNICAST);
 	return CMD_SUCCESS;
@@ -20707,11 +20896,13 @@ void bgp_config_write_distance(struct vty *vty, struct bgp *bgp, afi_t afi,
 	for (dest = bgp_table_top(bgp_distance_table[afi][safi]); dest;
 	     dest = bgp_route_next(dest)) {
 		bdistance = bgp_dest_get_bgp_distance_info(dest);
-		if (bdistance != NULL)
-			vty_out(vty, "  distance %d %pBD %s\n",
-				bdistance->distance, dest,
-				bdistance->access_list ? bdistance->access_list
-						       : "");
+		if (bdistance != NULL) {
+			vty_out(vty, "  distance %d %pFX", bdistance->distance,
+				bgp_dest_get_prefix(dest));
+			if (bdistance->access_list)
+				vty_out(vty, " %s", bdistance->access_list);
+			vty_out(vty, "\n");
+		}
 	}
 }
 
@@ -20793,7 +20984,11 @@ DEFUN(show_bgp_upa, show_bgp_upa_cmd,
 								&pi->attr->nexthop);
 					json_object_array_add(json_routes, json_route);
 				} else {
-					vty_out(vty, "*> %-18pFX", p);
+					bool valid = CHECK_FLAG(pi->flags, BGP_PATH_VALID);
+					bool best = CHECK_FLAG(pi->flags, BGP_PATH_SELECTED);
+
+					vty_out(vty, "%c%c %-18pFX", valid ? '*' : ' ',
+						best ? '>' : ' ', p);
 					vty_out(vty, "%-16pI4", &pi->attr->nexthop);
 					if (bgp_attr_exists(pi->attr, BGP_ATTR_MULTI_EXIT_DISC))
 						vty_out(vty, "%10u", pi->attr->med);
@@ -20891,7 +21086,7 @@ DEFUN(show_bgp_upa_statistics, show_bgp_upa_statistics_cmd,
 }
 
 /* Show aggregate-address configuration including UPA fields */
-DEFUN(show_bgp_aggregate, show_bgp_aggregate_cmd,
+DEFUN(show_bgp_aggregate_upa, show_bgp_aggregate_upa_cmd,
       "show bgp [<ipv4|ipv6> [unicast]] aggregate [A.B.C.D/M|X:X::X:X/M] [json]",
       SHOW_STR BGP_STR IP_STR IPV6_STR
       "Address Family modifier\n"
@@ -21140,7 +21335,7 @@ void bgp_route_init(void)
 	install_element(VIEW_NODE, &show_bgp_peerhash_cmd);
 	install_element(VIEW_NODE, &show_bgp_upa_cmd);
 	install_element(VIEW_NODE, &show_bgp_upa_statistics_cmd);
-	install_element(VIEW_NODE, &show_bgp_aggregate_cmd);
+	install_element(VIEW_NODE, &show_bgp_aggregate_upa_cmd);
 }
 
 void bgp_route_finish(void)

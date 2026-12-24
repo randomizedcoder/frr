@@ -532,7 +532,6 @@ static void ospf_packet_ls_ack_dump(struct stream *s, uint16_t length)
 
 static void ospf_header_dump(struct ospf_header *ospfh)
 {
-	char buf[9];
 	uint16_t auth_type = ntohs(ospfh->auth_type);
 
 	zlog_debug("Header");
@@ -550,8 +549,9 @@ static void ospf_header_dump(struct ospf_header *ospfh)
 	case OSPF_AUTH_NULL:
 		break;
 	case OSPF_AUTH_SIMPLE:
-		strlcpy(buf, (char *)ospfh->u.auth_data, sizeof(buf));
-		zlog_debug("  Simple Password %s", buf);
+		zlog_debug("  Simple Password %.*s",
+			   (int)OSPF_AUTH_SIMPLE_SIZE,
+			   (const char *)ospfh->u.auth_data);
 		break;
 	case OSPF_AUTH_CRYPTOGRAPHIC:
 		zlog_debug("  Cryptographic Authentication");
@@ -1088,9 +1088,9 @@ DEFPY (debug_ospf_event,
 
 	if (vty->node == CONFIG_NODE) {
 		if (no)
-			CONF_DEBUG_OFF(event, EVENT);
+			DEBUG_OFF(event, EVENT);
 		else
-			CONF_DEBUG_ON(event, EVENT);
+			DEBUG_ON(event, EVENT);
 	} else {
 		if (no) {
 			TERM_DEBUG_OFF(event, EVENT);
@@ -1118,16 +1118,19 @@ DEFPY (debug_ospf_nssa,
 			return CMD_NOT_MY_INSTANCE;
 	}
 
-	if (no) {
-		if (vty->node == CONFIG_NODE)
-			CONF_DEBUG_OFF(nssa, NSSA);
-		TERM_DEBUG_OFF(nssa, NSSA);
-		vty_out(vty, "OSPF NSSA debugging is off\n");
+	if (vty->node == CONFIG_NODE) {
+		if (no)
+			DEBUG_OFF(nssa, NSSA);
+		else
+			DEBUG_ON(nssa, NSSA);
 	} else {
-		if (vty->node == CONFIG_NODE)
-			CONF_DEBUG_ON(nssa, NSSA);
-		TERM_DEBUG_ON(nssa, NSSA);
-		vty_out(vty, "OSPF NSSA debugging is on\n");
+		if (no) {
+			TERM_DEBUG_OFF(nssa, NSSA);
+			vty_out(vty, "OSPF NSSA debugging is off\n");
+		} else {
+			TERM_DEBUG_ON(nssa, NSSA);
+			vty_out(vty, "OSPF NSSA debugging is on\n");
+		}
 	}
 	return CMD_SUCCESS;
 }
@@ -1423,10 +1426,13 @@ DEFPY (debug_ospf_qnbr,
 		else
 			DEBUG_ON(qnbr, QNBR);
 	} else {
-		if (no)
+		if (no) {
 			TERM_DEBUG_OFF(qnbr, QNBR);
-		else
+			vty_out(vty, "OSPF Quick Neighbor debugging is off\n");
+		} else {
 			TERM_DEBUG_ON(qnbr, QNBR);
+			vty_out(vty, "OSPF Quick Neighbor debugging is on\n");
+		}
 	}
 
 	return CMD_SUCCESS;
@@ -1443,8 +1449,7 @@ DEFUN (no_debug_ospf,
 	int i;
 
 	if (vty->node == CONFIG_NODE) {
-		CONF_DEBUG_OFF(event, EVENT);
-		CONF_DEBUG_OFF(nssa, NSSA);
+		DEBUG_OFF(event, EVENT);
 		DEBUG_OFF(ism, ISM_EVENTS);
 		DEBUG_OFF(ism, ISM_STATUS);
 		DEBUG_OFF(ism, ISM_TIMERS);
@@ -1458,7 +1463,7 @@ DEFUN (no_debug_ospf,
 		DEBUG_OFF(nsm, NSM_EVENTS);
 		DEBUG_OFF(nsm, NSM_STATUS);
 		DEBUG_OFF(nsm, NSM_TIMERS);
-		DEBUG_OFF(event, EVENT);
+		DEBUG_OFF(nssa, NSSA);
 		DEBUG_OFF(zebra, ZEBRA);
 		DEBUG_OFF(zebra, ZEBRA_INTERFACE);
 		DEBUG_OFF(zebra, ZEBRA_REDISTRIBUTE);
@@ -1477,6 +1482,8 @@ DEFUN (no_debug_ospf,
 
 		for (i = 0; i < 5; i++)
 			DEBUG_PACKET_OFF(i, flag);
+
+		return CMD_SUCCESS;
 	}
 
 	for (i = 0; i < 5; i++)
@@ -1510,6 +1517,8 @@ DEFUN (no_debug_ospf,
 	TERM_DEBUG_OFF(client_api, CLIENT_API);
 	TERM_DEBUG_OFF(opaque_lsa, OPAQUE_LSA);
 	TERM_DEBUG_OFF(qnbr, QNBR);
+
+	vty_out(vty, "OSPF debugging is off\n");
 
 	return CMD_SUCCESS;
 }

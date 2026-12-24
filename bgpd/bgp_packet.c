@@ -471,23 +471,8 @@ void bgp_generate_updgrp_packets(struct event *event)
 	}
 #endif
 
-	/* If the MRAI timer is running and we have conditional advertisement
-	 * configured, send the updates only after the MRAI timer expires unless
-	 * we have pending conditional advertisements.
-	 * Pending conditional advertisements are indicated by the conditional
-	 * advertisement timer which is set when conditional advertisement
-	 * processing is done and routes needs to be conditionally advertised or
-	 * withdrawn.
-	 */
-	if (event_is_scheduled(connection->t_routeadv) &&
-	    !CHECK_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING))
+	if (event_is_scheduled(connection->t_routeadv))
 		return;
-
-	if (CHECK_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING)) {
-		if (event_is_scheduled(connection->t_routeadv) && bgp_debug_neighbor_events(peer))
-			zlog_debug("%pBP: Pending conditional advertisement, ignoring MRAI timer",
-				   peer);
-	}
 
 	/*
 	 * Since the following is a do while loop
@@ -503,18 +488,14 @@ void bgp_generate_updgrp_packets(struct event *event)
 			SET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
 	}
 
-	if (outq_full) {
-		UNSET_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING);
+	if (outq_full)
 		return;
-	}
 
 	/* If a GR restarter, we have to wait till path-selection
 	 * is complete.
 	 */
-	if (!peer->bgp->gr_multihop_peer_exists && bgp_in_graceful_restart()) {
-		UNSET_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING);
+	if (!peer->bgp->gr_multihop_peer_exists && bgp_in_graceful_restart())
 		return;
-	}
 
 	do {
 		enum bgp_af_index index;
@@ -647,8 +628,6 @@ void bgp_generate_updgrp_packets(struct event *event)
 
 	if (generated)
 		bgp_writes_on(connection);
-
-	UNSET_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING);
 
 	bgp_write_proceed_actions(connection);
 }
@@ -1202,7 +1181,7 @@ static void bgp_notify_send_internal(struct peer_connection *connection,
 	 */
 	if (bgp_has_graceful_restart_notification(peer) && !hard_reset &&
 	    CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_MODE))
-		SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+		SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 
 	bgp_peer_gr_flags_update(peer);
 	BGP_GR_ROUTER_DETECT_AND_SEND_CAPABILITY_TO_ZEBRA(peer->bgp,
@@ -2206,8 +2185,11 @@ static int bgp_open_receive(struct peer_connection *connection, bgp_size_t size)
 					  notify_data_remote_as, 2);
 		return BGP_Stop;
 	} else if (CHECK_FLAG(peer->as_type, AS_AUTO)) {
-		if (remote_as == peer->bgp->as) {
-			peer->as = peer->local_as;
+		/* Same AS bgp_open_send() puts in My Autonomous System. */
+		as_t local_as = peer->change_local_as ? peer->change_local_as : peer->local_as;
+
+		if (remote_as == local_as) {
+			peer->as = local_as;
 			SET_FLAG(peer->as_type, AS_INTERNAL);
 			UNSET_FLAG(peer->as_type, AS_EXTERNAL);
 		} else {
@@ -2689,11 +2671,7 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 /* This define morphs the update case into a withdraw when lower levels
  * have signalled an error condition where this is best.
  */
-#define NLRI_ATTR_ARG                                                                             \
-	((attr_parse_ret != BGP_ATTR_PARSE_WITHDRAW &&                                            \
-	  attr_parse_ret != BGP_ATTR_PARSE_WITHDRAW_IGNORE)                                       \
-		 ? &attr                                                                          \
-		 : NULL)
+#define NLRI_ATTR_ARG (attr_parse_ret != BGP_ATTR_PARSE_WITHDRAW ? &attr : NULL)
 
 	update_len = end - stream_pnt(s) - attribute_len;
 
@@ -2709,19 +2687,13 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 	}
 
 	/* Logging the attribute. */
-	if (attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW ||
-	    attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW_IGNORE || BGP_DEBUG(update, UPDATE_IN) ||
+	if (attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW || BGP_DEBUG(update, UPDATE_IN) ||
 	    BGP_DEBUG(update, UPDATE_PREFIX)) {
 		ret = bgp_dump_attr(&attr, bm->rcvd_attr_str, sizeof(bm->rcvd_attr_str));
 
-		if (attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW ||
-		    attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW_IGNORE) {
+		/* The reason was already logged by bgp_attr_parse() */
+		if (attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW)
 			peer->stat_pfx_withdraw++;
-			if (attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW)
-				flog_err(EC_BGP_UPDATE_RCV,
-					 "%pBP rcvd UPDATE with errors in attr(s)!! Withdrawing route.",
-					 peer);
-		}
 
 		if (ret && bgp_debug_update(peer, NULL, NULL, 1) &&
 		    BGP_DEBUG(update, UPDATE_DETAIL)) {
@@ -2805,7 +2777,8 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 	 * Non-MP IPv4/Unicast EoR is a completely empty UPDATE
 	 * and MP EoR should have only an empty MP_UNREACH
 	 */
-	if (!update_len && !withdraw_len && nlris[NLRI_MP_UPDATE].length == 0) {
+	if (!update_len && !withdraw_len && nlris[NLRI_MP_UPDATE].length == 0 &&
+	    attr_parse_ret != BGP_ATTR_PARSE_WITHDRAW) {
 		afi_t afi = 0;
 		safi_t safi;
 		/* Non-MP IPv4/Unicast is a completely empty UPDATE - already
@@ -2830,9 +2803,6 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 	bgp_attr_unintern_sub(&attr);
 
 	peer->update_time = monotime(NULL);
-
-	/* Notify BGP Conditional advertisement scanner process */
-	peer->advmap_table_change = true;
 
 	/* Clear attribute string to prevent stale state from other call paths */
 	bm->rcvd_attr_str[0] = '\0';
@@ -2984,7 +2954,7 @@ static int bgp_notify_receive(struct peer_connection *connection, bgp_size_t siz
 	 */
 	if (bgp_has_graceful_restart_notification(peer) && !hard_reset &&
 	    CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_MODE))
-		SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+		SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 
 	bgp_peer_gr_flags_update(peer);
 	BGP_GR_ROUTER_DETECT_AND_SEND_CAPABILITY_TO_ZEBRA(peer->bgp,
@@ -3581,11 +3551,15 @@ static void bgp_dynamic_capability_enhe(uint8_t *pnt, int action, struct capabil
 			afi_t afi;
 			safi_t safi;
 			afi_t nh_afi;
+			iana_afi_t pkt_afi;
+			iana_safi_t pkt_safi;
 			struct bgp_enhe_capability bec = {};
 
 			memcpy(&bec, data, sizeof(bec));
-			afi = ntohs(bec.afi);
-			safi = ntohs(bec.safi);
+			pkt_afi = ntohs(bec.afi);
+			pkt_safi = ntohs(bec.safi);
+			afi = afi_iana2int(pkt_afi);
+			safi = safi_iana2int(pkt_safi);
 			nh_afi = afi_iana2int(ntohs(bec.nh_afi));
 
 			/* RFC 5549 specifies use of this capability only for IPv4 AFI,
@@ -3599,7 +3573,8 @@ static void bgp_dynamic_capability_enhe(uint8_t *pnt, int action, struct capabil
 			      safi == SAFI_LABELED_UNICAST)) {
 				flog_warn(EC_BGP_CAPABILITY_INVALID_DATA,
 					  "%s Unexpected afi/safi/next-hop afi: %s/%s/%u in Extended Next-hop capability, ignoring",
-					  peer->host, afi2str(afi), safi2str(safi), nh_afi);
+					  peer->host, iana_afi2str(pkt_afi),
+					  iana_safi2str(pkt_safi), nh_afi);
 				goto ignore;
 			}
 
@@ -4165,43 +4140,8 @@ static int bgp_capability_msg_parse(struct peer_connection *connection, uint8_t 
 		capability = lookup_msg(capcode_str, hdr->code, "Unknown");
 
 		/* Length sanity check, type-specific, for known capabilities */
-		switch (hdr->code) {
-		case CAPABILITY_CODE_MP:
-		case CAPABILITY_CODE_REFRESH:
-		case CAPABILITY_CODE_ORF:
-		case CAPABILITY_CODE_RESTART:
-		case CAPABILITY_CODE_AS4:
-		case CAPABILITY_CODE_ADDPATH:
-		case CAPABILITY_CODE_DYNAMIC:
-		case CAPABILITY_CODE_ENHE:
-		case CAPABILITY_CODE_FQDN:
-		case CAPABILITY_CODE_ENHANCED_RR:
-		case CAPABILITY_CODE_EXT_MESSAGE:
-		case CAPABILITY_CODE_ROLE:
-		case CAPABILITY_CODE_SOFT_VERSION:
-		case CAPABILITY_CODE_PATHS_LIMIT:
-		case CAPABILITY_CODE_LLGR:
-			if (hdr->length < cap_minsizes[hdr->code]) {
-				zlog_info("%pBP: %s Capability length error: got %u, expected at least %u",
-					  peer, capability, hdr->length,
-					  (unsigned int)cap_minsizes[hdr->code]);
-				bgp_notify_send(connection, BGP_NOTIFY_OPEN_ERR,
-						BGP_NOTIFY_OPEN_MALFORMED_ATTR);
-				goto done;
-			}
-			if (hdr->length &&
-			    hdr->length % cap_modsizes[hdr->code] != 0) {
-				zlog_info("%pBP %s Capability length error: got %u, expected a multiple of %u",
-					  peer, capability, hdr->length,
-					  (unsigned int)cap_modsizes[hdr->code]);
-				bgp_notify_send(connection, BGP_NOTIFY_OPEN_ERR,
-						BGP_NOTIFY_OPEN_MALFORMED_ATTR);
-				goto done;
-			}
-			break;
-		default:
-			break;
-		}
+		if (!bgp_capability_length_check(connection, hdr->code, hdr->length))
+			goto done;
 
 		switch (hdr->code) {
 		case CAPABILITY_CODE_SOFT_VERSION:

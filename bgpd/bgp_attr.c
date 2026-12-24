@@ -114,13 +114,21 @@ static void *cluster_hash_alloc(void *p)
 }
 
 /* Cluster list related functions. */
-static struct cluster_list *cluster_parse(struct in_addr *pnt, int length)
+static struct cluster_list *cluster_parse(struct stream *s, int length)
 {
+	/*
+	 * The cluster IDs on the wire are not aligned for struct in_addr, so
+	 * copy them before the hash lookup.
+	 */
+	struct in_addr ids[BGP_CLUSTER_LIST_IDS_MAX];
 	struct cluster_list tmp = {};
 	struct cluster_list *cluster;
 
 	tmp.length = length;
-	tmp.list = length == 0 ? NULL : pnt;
+	if (length) {
+		stream_get(ids, s, length);
+		tmp.list = ids;
+	}
 
 	cluster = hash_get(cluster_hash, &tmp, cluster_hash_alloc);
 	cluster->refcnt++;
@@ -3140,11 +3148,16 @@ bgp_attr_cluster_list(struct bgp_attr_parser_args *args)
 	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
 		goto cluster_list_ignore;
 
-	bgp_attr_set_cluster(attr, cluster_parse((struct in_addr *)stream_pnt(connection->curr),
-						 length));
+	/* RFC 4456 defines no maximum; this is a local limit. */
+	if (length > BGP_CLUSTER_LIST_IDS_MAX * IPV4_MAX_BYTELEN) {
+		flog_err(EC_BGP_ATTR_LEN,
+			 "%pBP: CLUSTER_LIST of %d cluster IDs exceeds the limit of %d", peer,
+			 length / IPV4_MAX_BYTELEN, BGP_CLUSTER_LIST_IDS_MAX);
 
-	/* XXX: Fix cluster_parse to use stream API and then remove this */
-	stream_forward_getp(connection->curr, length);
+		return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_ATTR_LENG_ERR, args->total);
+	}
+
+	bgp_attr_set_cluster(attr, cluster_parse(connection->curr, length));
 
 	return BGP_ATTR_PARSE_PROCEED;
 
@@ -3169,6 +3182,10 @@ int bgp_mp_reach_parse(struct bgp_attr_parser_args *args,
 	struct peer *const peer = connection->peer;
 	struct attr *const attr = args->attr;
 	const bgp_size_t length = args->length;
+	/* A next hop that cannot be used makes this treat-as-withdraw, but
+	 * the NLRI still have to be located, so they get withdrawn.
+	 */
+	enum bgp_attr_parse_ret nh_ret = BGP_ATTR_PARSE_PROCEED;
 
 	/* Set end of packet. */
 	s = BGP_INPUT(connection);
@@ -3242,7 +3259,7 @@ int bgp_mp_reach_parse(struct bgp_attr_parser_args *args,
 		if (ipv4_martian(&attr->mp_nexthop_global_in) && !peer->bgp->allow_martian) {
 			zlog_warn("%s sent martian nexthop %pI4 in MP_REACH_NLRI", peer->host,
 				  &attr->mp_nexthop_global_in);
-			return BGP_ATTR_PARSE_WITHDRAW;
+			nh_ret = BGP_ATTR_PARSE_WITHDRAW;
 		}
 
 		/* Probably needed for RFC 2283 */
@@ -3261,7 +3278,8 @@ int bgp_mp_reach_parse(struct bgp_attr_parser_args *args,
 			if (!peer->nexthop.ifp) {
 				zlog_warn("%s sent a v6 global attribute but address is a V6 LL and there's no peer interface information. Hence, withdrawing",
 					  peer->host);
-				return BGP_ATTR_PARSE_WITHDRAW;
+				nh_ret = BGP_ATTR_PARSE_WITHDRAW;
+				break;
 			}
 			attr->nh_ifindex = peer->nexthop.ifp->ifindex;
 			if (if_is_operative(peer->nexthop.ifp))
@@ -3291,7 +3309,7 @@ int bgp_mp_reach_parse(struct bgp_attr_parser_args *args,
 				if (peer->bgp->inst_type != BGP_INSTANCE_TYPE_VIEW) {
 					zlog_warn("%s sent a v6 global and LL attribute but global address is a V6 LL and there's no peer interface information. Hence, withdrawing",
 						  peer->host);
-					return BGP_ATTR_PARSE_WITHDRAW;
+					nh_ret = BGP_ATTR_PARSE_WITHDRAW;
 				}
 				/* For views, set nh_ifindex to 0 since we don't have interface info */
 				attr->nh_ifindex = 0;
@@ -3339,7 +3357,7 @@ int bgp_mp_reach_parse(struct bgp_attr_parser_args *args,
 			if (peer->bgp->inst_type != BGP_INSTANCE_TYPE_VIEW) {
 				zlog_warn("%s sent a v6 LL next-hop and there's no peer interface information. Hence, withdrawing",
 					  peer->host);
-				return BGP_ATTR_PARSE_WITHDRAW;
+				nh_ret = BGP_ATTR_PARSE_WITHDRAW;
 			}
 			/* For views, set nh_lla_ifindex to 0 since we don't have interface info */
 			attr->nh_lla_ifindex = 0;
@@ -3394,7 +3412,7 @@ int bgp_mp_reach_parse(struct bgp_attr_parser_args *args,
 
 	bgp_attr_set(attr, BGP_ATTR_MP_REACH_NLRI);
 
-	return BGP_ATTR_PARSE_PROCEED;
+	return nh_ret;
 #undef LEN_LEFT
 }
 
@@ -4141,8 +4159,10 @@ bgp_attr_psid_sub(uint8_t type, uint16_t length,
 		srgb_count = length / BGP_PREFIX_SID_ORIGINATOR_SRGB_LENGTH;
 
 		for (int i = 0; i < srgb_count; i++) {
-			stream_get(&srgb_base, connection->curr, 3);
-			stream_get(&srgb_range, connection->curr, 3);
+			srgb_base = stream_get3(connection->curr);
+			srgb_range = stream_get3(connection->curr);
+			(void)srgb_base;
+			(void)srgb_range;
 		}
 	} else if (type == BGP_PREFIX_SID_VPN_SID) {
 		if (length != BGP_PREFIX_SID_VPN_SID_LENGTH) {
@@ -4847,6 +4867,11 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 {
 	struct peer *peer = connection->peer;
 	enum bgp_attr_parse_ret ret;
+	bool withdraw = false;
+	/* treat-as-withdraw caused by a malformed attribute, not by
+	 * `neighbor X path-attribute treat-as-withdraw`
+	 */
+	bool attr_error = false;
 	uint8_t flag = 0;
 	uint8_t type = 0;
 	bgp_size_t length = 0;
@@ -4892,8 +4917,8 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 				  "%s: error BGP attribute length %lu is smaller than min len",
 				  peer->host,
 				  (unsigned long)(endp - stream_pnt(BGP_INPUT(connection))));
-			ret = BGP_ATTR_PARSE_WITHDRAW;
-			goto done;
+			withdraw = attr_error = true;
+			break;
 		}
 
 		/* Fetch attribute flag and type.
@@ -4911,8 +4936,8 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 				  "%s: Extended length set, but just %lu bytes of attr header",
 				  peer->host,
 				  (unsigned long)(endp - stream_pnt(BGP_INPUT(connection))));
-			ret = BGP_ATTR_PARSE_WITHDRAW;
-			goto done;
+			withdraw = attr_error = true;
+			break;
 		}
 
 		/* Check extended attribute length bit. */
@@ -4938,10 +4963,8 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 			flog_warn(EC_BGP_ATTRIBUTE_PARSE_WITHDRAW,
 				  "%s: Attribute %s, parse error - treating as withdrawal",
 				  peer->host, lookup_msg(attr_str, type, NULL));
-			ret = BGP_ATTR_PARSE_WITHDRAW;
-			stream_forward_getp(BGP_INPUT(connection),
-					    endp - BGP_INPUT_PNT(connection));
-			goto done;
+			withdraw = attr_error = true;
+			break;
 		}
 
 		/* If attribute appears more than once in the UPDATE message,
@@ -4992,6 +5015,15 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 			.total = attr_endp - startp,
 		};
 
+		/* RFC 7606 3(h), 3(j), 5.2: after treat-as-withdraw, only
+		 * MP_REACH_NLRI/MP_UNREACH_NLRI still decide between
+		 * treat-as-withdraw and session reset, skip the rest.
+		 */
+		if (withdraw && type != BGP_ATTR_MP_REACH_NLRI && type != BGP_ATTR_MP_UNREACH_NLRI) {
+			stream_set_getp(BGP_INPUT(connection),
+					attr_endp - STREAM_DATA(BGP_INPUT(connection)));
+			continue;
+		}
 
 		/* If any recognized attribute has Attribute Flags that conflict
 		   with the Attribute Type Code, then the Error Subcode is set
@@ -5004,6 +5036,10 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 				attr_args.total);
 			if (ret == BGP_ATTR_PARSE_PROCEED)
 				continue;
+			if (ret == BGP_ATTR_PARSE_WITHDRAW) {
+				withdraw = attr_error = true;
+				continue;
+			}
 			stream_forward_getp(BGP_INPUT(connection),
 					    endp - BGP_INPUT_PNT(connection));
 			goto done;
@@ -5106,14 +5142,18 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 				  lookup_msg(attr_str, type, NULL));
 			goto done;
 		}
-		if (ret == BGP_ATTR_PARSE_WITHDRAW || ret == BGP_ATTR_PARSE_WITHDRAW_IGNORE) {
-			if (ret == BGP_ATTR_PARSE_WITHDRAW)
+		if (ret == BGP_ATTR_PARSE_WITHDRAW) {
+			/* Not an error if configured with path-attribute treat-as-withdraw */
+			if (!peer->withdraw_attrs[type]) {
 				flog_warn(EC_BGP_ATTRIBUTE_PARSE_WITHDRAW,
 					  "%s: Attribute %s, parse error - treating as withdrawal",
 					  peer->host, lookup_msg(attr_str, type, NULL));
-			stream_forward_getp(BGP_INPUT(connection),
-					    endp - BGP_INPUT_PNT(connection));
-			goto done;
+				attr_error = true;
+			}
+			withdraw = true;
+			stream_set_getp(BGP_INPUT(connection),
+					attr_endp - STREAM_DATA(BGP_INPUT(connection)));
+			continue;
 		}
 
 		/* Check the fetched length.
@@ -5134,6 +5174,10 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 						 attr_args.total);
 			if (ret == BGP_ATTR_PARSE_PROCEED)
 				continue;
+			if (ret == BGP_ATTR_PARSE_WITHDRAW) {
+				withdraw = attr_error = true;
+				continue;
+			}
 			stream_forward_getp(BGP_INPUT(connection),
 					    endp - BGP_INPUT_PNT(connection));
 			goto done;
@@ -5147,6 +5191,23 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 		 */
 		if (CHECK_FLAG(flag, BGP_ATTR_FLAG_PARTIAL) && bgp_attr_exists_type(attr, type))
 			bgp_attr_partial_set(attr, type);
+	}
+
+	if (withdraw) {
+		/* RFC 7606 5.2: without reachable NLRI, an attribute error
+		 * cannot be treat-as-withdraw, session reset MUST be used.
+		 */
+		if (attr_error && !has_nlri && !mp_update->length) {
+			flog_warn(EC_BGP_ATTRIBUTE_PARSE_ERROR,
+				  "%s: attribute error in an UPDATE without reachable NLRI, resetting session",
+				  peer->host);
+			bgp_notify_send(connection, BGP_NOTIFY_UPDATE_ERR,
+					BGP_NOTIFY_UPDATE_MAL_ATTR);
+			ret = BGP_ATTR_PARSE_ERROR;
+		} else {
+			ret = BGP_ATTR_PARSE_WITHDRAW;
+		}
+		goto done;
 	}
 
 	/*
@@ -5232,13 +5293,13 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 
 	ret = BGP_ATTR_PARSE_PROCEED;
 done:
-	/* On WITHDRAW/WITHDRAW_IGNORE the parser stopped early without
+	/* On WITHDRAW the parser may have stopped early without
 	 * consuming all attribute bytes.  RFC 7606 s.5.1 requires using
 	 * Total Attribute Length to locate the NLRI field, so reset the
 	 * stream to the known-good post-attribute position here rather
 	 * than relying on the caller to do it.
 	 */
-	if (ret == BGP_ATTR_PARSE_WITHDRAW || ret == BGP_ATTR_PARSE_WITHDRAW_IGNORE)
+	if (ret == BGP_ATTR_PARSE_WITHDRAW)
 		stream_forward_getp(BGP_INPUT(connection), endp - BGP_INPUT_PNT(connection));
 
 	/*
@@ -5803,8 +5864,13 @@ size_t bgp_packet_mpattr_prefix_size(afi_t afi, safi_t safi,
 			size += 1;
 		break;
 	case SAFI_BGP_LS:
-		/* TODO: add explanation */
-		size = 0;
+		/*
+		 * Only the prefix is passed in here, not the bgp_ls_nlri, so
+		 * the exact encoded length - which depends on the optional
+		 * TLVs present - cannot be computed. Reserve an upper bound
+		 * for the largest NLRI type instead.
+		 */
+		size = BGP_LS_NLRI_MAX_SIZE;
 		break;
 	case SAFI_UNREACH:
 		/*
@@ -6606,6 +6672,8 @@ void bgp_packet_mpunreach_end(struct stream *s, size_t attrlen_pnt)
 /* Initialization of attribute. */
 void bgp_attr_init(void)
 {
+	if (attrhash)
+		return;
 	aspath_init();
 	attrhash_init();
 	community_init();
@@ -6976,7 +7044,7 @@ enum bgp_attr_parse_ret bgp_attr_ignore(struct peer *peer, uint8_t type)
 	 * bgp_update_receive().
 	 */
 	if (withdraw)
-		return BGP_ATTR_PARSE_WITHDRAW_IGNORE;
+		return BGP_ATTR_PARSE_WITHDRAW;
 
 	peer->stat_pfx_discard++;
 	return BGP_ATTR_PARSE_PROCEED;
