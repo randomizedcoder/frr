@@ -1145,6 +1145,16 @@ void rtm_read(struct rt_msghdr *rtm)
 	if (flags & RTF_WASCLONED)
 		return;
 #endif
+#ifdef RTF_LLDATA /*freebsd, netbsd*/
+	/*
+	 * FreeBSD and NetBSD report neighbor cache entries (e.g. IPv6 ND)
+	 * with RTF_LLDATA. They are not routes: as kernel routes they
+	 * would override static or BGP host routes. Not needed on macOS,
+	 * which already drops its cloned neighbor entries (RTF_WASCLONED).
+	 */
+	if (flags & RTF_LLDATA)
+		return;
+#endif
 
 	if ((rtm->rtm_type == RTM_ADD || rtm->rtm_type == RTM_CHANGE)
 	    && !(flags & RTF_UP))
@@ -1937,6 +1947,12 @@ void kernel_update_multi(struct dplane_ctx_list_head *ctx_list)
 			res = ZEBRA_DPLANE_REQUEST_SUCCESS;
 			break;
 
+		/* Multicast southbound is only consumed by FPM - no-op here */
+		case DPLANE_OP_MROUTE_INSTALL:
+		case DPLANE_OP_MROUTE_DELETE:
+			res = ZEBRA_DPLANE_REQUEST_SUCCESS;
+			break;
+
 		case DPLANE_OP_INTF_NETCONFIG:
 			res = kernel_intf_netconf_update(ctx);
 			break;
@@ -1961,6 +1977,7 @@ void kernel_update_multi(struct dplane_ctx_list_head *ctx_list)
 		case DPLANE_OP_VLAN_INSTALL:
 		case DPLANE_OP_FDB_READ:
 		case DPLANE_OP_NEIGH_READ:
+		case DPLANE_OP_INTF_READ:
 		case DPLANE_OP_TC_QDISC_READ:
 		case DPLANE_OP_TC_QDISC_NOTIFY:
 		case DPLANE_OP_TUNNEL_NOTIFY:

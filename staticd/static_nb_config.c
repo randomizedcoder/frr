@@ -455,8 +455,7 @@ static int static_nexthop_srv6_segs_modify(struct nb_cb_modify_args *args)
 
 	memcpy(&nh->snh_seg.seg[index], &cli_seg, sizeof(struct in6_addr));
 
-	if (memcmp(&old_seg, &nh->snh_seg.seg[index],
-		   sizeof(struct in6_addr)) != 0)
+	if (IPV6_ADDR_CMP(&old_seg, &nh->snh_seg.seg[index]) != 0)
 		nh->state = STATIC_START;
 
 	return NB_OK;
@@ -1787,6 +1786,8 @@ int routing_control_plane_protocols_control_plane_protocol_staticd_segment_routi
 
 	loc_name = yang_dnode_get_string(args->dnode, "../locator-name");
 	snprintf(sid->locator_name, sizeof(sid->locator_name), "%s", loc_name);
+	/* Tied to the new locator only once apply_finish finds it */
+	sid->locator = NULL;
 
 	return NB_OK;
 }

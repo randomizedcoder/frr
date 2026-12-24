@@ -248,6 +248,7 @@ static struct peer *peer_xfer_conn(struct peer *from_peer)
 	}
 
 	peer->as = from_peer->as;
+	(void)peer_sort(peer);
 	peer->v_holdtime = from_peer->v_holdtime;
 	peer->v_keepalive = from_peer->v_keepalive;
 	peer->v_routeadv = from_peer->v_routeadv;
@@ -431,10 +432,13 @@ void bgp_timer_set(struct peer_connection *connection)
 		   connect timer is expired, change status to Connect. */
 		event_cancel(&connection->t_start);
 		/* If peer is passive mode or held by BFD strict mode, do not set
-		 * connect timer.
+		 * connect timer. Same when waiting for a restarting GR peer,
+		 * unless a graceful NOTIFICATION (RFC 8538) started the wait:
+		 * then both ends wait, and one of them has to connect.
 		 */
 		if (CHECK_FLAG(peer->flags, PEER_FLAG_PASSIVE) ||
-		    CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT) ||
+		    (CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT) &&
+		     !CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_NOTIFY)) ||
 		    CHECK_FLAG(peer->sflags, PEER_STATUS_BFD_STRICT_HOLD)) {
 			event_cancel(&connection->t_connect);
 		} else {
@@ -729,7 +733,7 @@ static void bgp_graceful_restart_timer_off(struct peer_connection *connection)
 			       PEER_STATUS_LLGR_WAIT))
 			return;
 
-	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 	event_cancel(&connection->t_gr_stale);
 
 	if (peer_dynamic_neighbor(peer) &&
@@ -739,6 +743,10 @@ static void bgp_graceful_restart_timer_off(struct peer_connection *connection)
 				   peer->host,
 				   bgp_peer_get_connection_direction_string(connection));
 		peer_delete(peer);
+		/*
+		 * peer_delete() may free the connection; don't touch it again
+		 */
+		return;
 	}
 
 	bgp_timer_set(connection);
@@ -782,7 +790,7 @@ static void bgp_set_llgr_stale(struct peer *peer, afi_t afi, safi_t safi)
 	struct attr attr;
 	struct attr *old_attr;
 
-	if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN) {
+	if (bgp_safi_has_rd_table(safi)) {
 		for (dest = bgp_table_top(bgp->rib[afi][safi]); dest; dest = bgp_route_next(dest)) {
 			struct bgp_dest *rm;
 
@@ -1021,19 +1029,22 @@ static void bgp_graceful_deferral_timer_expire(struct event *event)
 	afi_t afi;
 	safi_t safi;
 	struct bgp *bgp;
+	bool tier2_gr;
 	bool multihop_eors_pending = false;
 
 	info = EVENT_ARG(event);
 	afi = info->afi;
 	safi = info->safi;
 	bgp = info->bgp;
+	tier2_gr = info->tier2_gr;
+	XFREE(MTYPE_TMP, info);
 
 	/*
 	 * If tier 2 timer expired then set then set the
 	 * select_defer_over_tier2 to true to indicate that
 	 * BGP tier2 bestpath selection can be done now.
 	 */
-	if (info->tier2_gr)
+	if (tier2_gr)
 		bgp->gr_info[afi][safi].select_defer_over_tier2 = true;
 	else
 		bgp->gr_info[afi][safi].select_defer_over = true;
@@ -1052,14 +1063,11 @@ static void bgp_graceful_deferral_timer_expire(struct event *event)
 	/* Best path selection */
 	if (BGP_DEBUG(graceful_restart, GRACEFUL_RESTART))
 		zlog_debug("%s: Starting %s deferred path selection for %s, #routes %d -- timeout",
-			   bgp->name_pretty, (info->tier2_gr) ? "2nd" : "1st",
+			   bgp->name_pretty, tier2_gr ? "2nd" : "1st",
 			   get_afi_safi_str(afi, safi, false), bgp->gr_info[afi][safi].gr_deferred);
 
-	frrtrace(5, frr_bgp, gr_deferral_timer_expiry, bgp->name_pretty, info->tier2_gr, afi, safi,
+	frrtrace(5, frr_bgp, gr_deferral_timer_expiry, bgp->name_pretty, tier2_gr, afi, safi,
 		 bgp->gr_info[afi][safi].gr_deferred);
-
-
-	XFREE(MTYPE_TMP, info);
 
 	bgp_do_deferred_path_selection(bgp, afi, safi);
 }
@@ -1163,6 +1171,11 @@ void bgp_update_delay_end(struct bgp *bgp)
 #else
 	work_queue_unplug(bgp->process_queue);
 #endif
+
+	/* Evaluate condition-maps so condition_met is correct before routes
+	 * are re-announced at the end of the update delay.
+	 */
+	update_group_evaluate_condition_map(bgp, false);
 
 	/* Re-announce the routes once the update-delay timer expires.
 	 * This is needed to ensure that the routes are re-advertised to the
@@ -2261,15 +2274,26 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 	if (peer_established(connection)) {
 		peer->dropped++;
 
-		if (peer->bfd_config && (peer->last_reset == PEER_DOWN_UPDATE_SOURCE_CHANGE ||
-					 peer->last_reset == PEER_DOWN_MULTIHOP_CHANGE))
+		/*
+		 * A bfd strict peer keeps its session: BGP comes back up only on
+		 * its state, so removing it lets BGP establish a session using the
+		 * stale BFD Up state, and a strict remote then rejects us.  New
+		 * parameters were already applied when the configuration changed.
+		 */
+		if (peer->bfd_config &&
+		    (peer->last_reset == PEER_DOWN_UPDATE_SOURCE_CHANGE ||
+		     peer->last_reset == PEER_DOWN_MULTIHOP_CHANGE) &&
+		    !CHECK_FLAG(peer->flags, PEER_FLAG_BFD_STRICT)) {
 			bfd_sess_uninstall(peer->bfd_config->session);
+			/*
+			 * The session parameters are kept, so nothing looks changed
+			 * when the peer reconnects: install it again from there.
+			 */
+			peer->bfd_config->install_pending = true;
+		}
 
 		if (peer->bfd_config)
 			event_cancel(&peer->bfd_config->t_hold_timer);
-
-		/* Notify BGP conditional advertisement process */
-		peer->advmap_table_change = true;
 
 		/* bgp log-neighbor-changes of neighbor Down */
 		if (CHECK_FLAG(bgp->flags, BGP_FLAG_LOG_NEIGHBOR_CHANGES)) {
@@ -3132,7 +3156,7 @@ static void bgp_peer_process_gr_cap_clear_stale(struct peer *peer)
 			zlog_debug("%pBP: graceful restart timer stopped", peer);
 	}
 
-	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 	peer->notify.hard_reset = false;
 	FOREACH_AFI_SAFI_NSF (afi, safi) {
 		if (peer->afc_nego[afi][safi] && CHECK_FLAG(peer->cap, PEER_CAP_RESTART_ADV) &&

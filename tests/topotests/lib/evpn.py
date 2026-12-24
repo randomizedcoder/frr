@@ -11,13 +11,78 @@
 evpn.py: Library of helper functions for EVPN testing
 """
 
+import functools
 import ipaddress
 import json
+import platform
 import re
 import shlex
+import subprocess
 import sys
 from lib import topotest
 from lib.topolog import logger
+
+
+# Kernels with upstream 98fc57d16744 ("vxlan: reject dynamic fdb entries
+# that reference a nexthop id") but without its correction 7308ef8b4a67
+# ("vxlan: Stop rejecting dynamic FDB entries with a nexthop ID") reject a
+# dynamic VXLAN FDB entry pointing at a nexthop id. FRR installs an EVPN-MH
+# remote MAC behind an ES that way, so tests needing one cannot pass there.
+# The reject went to stable trees and distribution builds of many versions
+# and flavors, so the kernel is probed instead of matching release strings.
+_VXLAN_NH_FDB_REJECT = "A nexthop fdb cannot be dynamic"
+_VXLAN_NH_FDB_PROBE = """
+set -e
+ip link add vxnhprobe type vxlan id 4242 dstport 4789 nolearning
+ip nexthop add id 1 via 192.0.2.1 fdb
+ip nexthop add id 2 group 1 fdb
+set +e
+bridge fdb add 02:00:5e:00:53:01 dev vxnhprobe self extern_learn dynamic nhid 2
+rc=$?
+ip link del vxnhprobe
+exit $rc
+"""
+
+
+def vxlan_nh_fdb_probe_reason(rc, output, release):
+    """
+    Read the result of _VXLAN_NH_FDB_PROBE: the skip reason when the kernel
+    rejected the dynamic nexthop FDB entry, None otherwise. A probe failing
+    for another reason (no unshare, no nexthop support, ...) does not skip:
+    the test keeps its own requirements.
+    """
+    if rc == 0 or _VXLAN_NH_FDB_REJECT not in (output or ""):
+        return None
+    return (
+        "kernel %s rejects a dynamic VXLAN FDB entry with a nexthop id "
+        "(98fc57d16744 without 7308ef8b4a67)" % release
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def vxlan_dynamic_nh_fdb_skip_reason():
+    """
+    Why to skip a test installing an EVPN-MH remote MAC behind an ES (a
+    dynamic VXLAN FDB entry with a nexthop id) on this kernel, or None to
+    run it. The probe runs once, in a throwaway network namespace.
+    """
+    release = platform.release()
+    try:
+        p = subprocess.run(
+            ["unshare", "--net", "sh", "-c", _VXLAN_NH_FDB_PROBE],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        logger.debug("vxlan nh fdb: probe did not run (%s), running", error)
+        return None
+    logger.debug(
+        "vxlan nh fdb: kernel %s probe rc %s output %r", release, p.returncode, p.stdout
+    )
+    return vxlan_nh_fdb_probe_reason(p.returncode, p.stdout, release)
 
 
 def _evpn_elide_ifindex(data):
@@ -1619,6 +1684,25 @@ def get_l3vni_bridge_vlan(dut, vni):
     return bridge, vxlan, vlan
 
 
+def add_svd_vlan_vni_mapping(dut, vlan, vni, vxlan="vxlan0"):
+    """Add an SVD VLAN-to-VNI mapping to a VXLAN device."""
+    dut.cmd_raises(f"bridge vlan add dev {vxlan} vid {vlan}")
+    dut.cmd_raises(f"bridge vlan add dev {vxlan} vid {vlan} tunnel_info id {vni}")
+
+
+def del_svd_vlan_vni_mapping(dut, vlan, vxlan="vxlan0"):
+    """Delete an SVD VLAN mapping from a VXLAN device."""
+    dut.cmd_raises(f"bridge vlan del dev {vxlan} vid {vlan}")
+
+
+def create_evpn_access_bd_bond(dut, bond, bridge, vlan):
+    """Create a bond as a member of an EVPN access bridge VLAN."""
+    dut.cmd_raises(f"ip link add {bond} type bond mode active-backup")
+    dut.cmd_raises(f"ip link set dev {bond} master {bridge}")
+    dut.cmd_raises(f"bridge vlan add dev {bond} vid {vlan}")
+    dut.cmd_raises(f"ip link set dev {bond} up")
+
+
 def bridge_fdb_flush_cmd(bridge, vlan=0):
     """
     Return a `bridge fdb flush dev <bridge> [vlan <vid>]` command.
@@ -2608,6 +2692,33 @@ def evpn_plumb_vni(router, vni, local_vtep, vrf=None):
     )
     for cmd in cmds:
         router.cmd_raises(cmd)
+
+
+def evpn_add_l3vni_access_vlan(router, vni, new_vlan, vrf):
+    """Add a replacement VLAN SVI and move an L3VNI's access VLAN."""
+    br = "br{}".format(vni)
+    vxlan = "vxlan{}".format(vni)
+    svi = "vlan{}".format(new_vlan)
+    router.net.add_vlan(svi, br, new_vlan)
+    router.net.attach_iface_to_l3vrf(svi, vrf)
+    cmds = [
+        "bridge vlan add vid {} dev {} self".format(new_vlan, br),
+        "bridge vlan add vid {} dev {} pvid untagged".format(new_vlan, vxlan),
+    ]
+    for cmd in cmds:
+        router.cmd_raises(cmd)
+
+
+def evpn_get_kernel_neigh(router, address):
+    """Return kernel neighbors, failing with context if JSON is malformed."""
+    cmd = "ip -j neigh show {}".format(address)
+    output = router.cmd_raises(cmd)
+    try:
+        return json.loads(output) if output.strip() else []
+    except json.JSONDecodeError as error:
+        raise AssertionError(
+            f"{router.name}: invalid JSON from '{cmd}': {error}; output: {output!r}"
+        ) from error
 
 
 def _evpn_vni_json(router, vrf=None, vni=None):

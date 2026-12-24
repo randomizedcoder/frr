@@ -411,11 +411,28 @@ Route Selection
    sequences should should be taken into account during the BGP best path
    decision process.
 
-.. clicmd:: bgp bestpath as-path multipath-relax
+.. clicmd:: bgp bestpath as-path multipath-relax [<as-set|no-as-set>]
 
    This command specifies that BGP decision process should consider paths
    of equal AS_PATH length candidates for multipath computation. Without
    the knob, the entire AS_PATH must match for multipath computation.
+
+   With ``as-set``, the attributes of all multipaths are merged into the
+   advertised route: the AS_PATHs are aggregated into an AS_SET, the worst
+   ORIGIN is used, communities, extended communities and large communities
+   are merged, and ATOMIC_AGGREGATE is set if any multipath carries it.
+   If an AS_SET is formed, the AGGREGATOR attributes of the multipaths are
+   replaced with the local AS number and router-id (RFC 4271).
+
+   ``as-set`` has no effect if :clicmd:`bgp reject-as-sets` is enabled
+   (default), and the bestpath's attributes are advertised as with
+   ``no-as-set``. Otherwise the AS_SET would be dropped on egress, making
+   the local AS the origin AS of the prefix, and the contributing ASes
+   would accept the route back.
+
+   .. deprecated:: 10.9
+      ``as-set`` is deprecated, because AS_SET is deprecated by RFC 9774,
+      and will be removed. ``no-as-set`` is the default behavior.
 
 .. clicmd:: bgp bestpath compare-routerid
 
@@ -1420,7 +1437,7 @@ Route Aggregation-IPv4 Address Family
    Similar to `summary-only`, but will only suppress more specific routes that
    are matched by the selected route-map.
 
-.. clicmd:: aggregate-address A.B.C.D/M upa [drop] [max-routes (1-4294967295)]
+.. clicmd:: aggregate-address A.B.C.D/M upa [drop] [max-routes (1-65535)]
 
    Enable Unreachable Prefix Announcement (UPA) for this aggregate. When component
    routes are withdrawn or become unreachable, UPA routes are originated with
@@ -1432,7 +1449,8 @@ Route Aggregation-IPv4 Address Family
    the prefix.
 
    The ``max-routes`` parameter specifies a cap on the number of simultaneous
-   UPA routes that can be originated for this aggregate (0 = unlimited).
+   UPA routes that can be originated for this aggregate. Without
+   ``max-routes``, the number of UPA routes is not limited.
 
    See :ref:`bgp-upa` for detailed information about UPA configuration and behavior.
 
@@ -1489,7 +1507,7 @@ Route Aggregation-IPv6 Address Family
    Similar to `summary-only`, but will only suppress more specific routes that
    are matched by the selected route-map.
 
-.. clicmd:: aggregate-address X:X::X:X/M upa [drop] [max-routes (1-4294967295)]
+.. clicmd:: aggregate-address X:X::X:X/M upa [drop] [max-routes (1-65535)]
 
    Enable Unreachable Prefix Announcement (UPA) for this aggregate. When component
    routes are withdrawn or become unreachable, UPA routes are originated with
@@ -1501,7 +1519,8 @@ Route Aggregation-IPv6 Address Family
    the prefix.
 
    The ``max-routes`` parameter specifies a cap on the number of simultaneous
-   UPA routes that can be originated for this aggregate (0 = unlimited).
+   UPA routes that can be originated for this aggregate. Without
+   ``max-routes``, the number of UPA routes is not limited.
 
    See :ref:`bgp-upa` for detailed information about UPA configuration and behavior.
 
@@ -3887,6 +3906,8 @@ happened automatically if local-role is set.
    ``neighbor PEER dont-capability-negotiate`` or after the neighbor rejected
    the OPEN message with an Unsupported Optional Parameter Notification.
 
+.. _bgp-labeled-unicast:
+
 Labeled unicast
 ---------------
 
@@ -3897,6 +3918,14 @@ Labeled unicast
 By default, locally advertised prefixes use the `implicit-null` label to
 encode in the outgoing NLRI. The following command uses the `explicit-null`
 label value for all the BGP instances.
+
+When this router announces IPv6 labeled-unicast (6PE) routes with itself as
+the nexthop over an IPv4 BGP session, it sends the IPv4-mapped IPv6 address
+``::ffff:A.B.C.D`` of the session's local IPv4 address, as :rfc:`4798`
+specifies. To announce a global IPv6 nexthop instead, for example over IPv6
+MPLS LSPs, apply an outbound route-map that sets it under
+``address-family ipv6 labeled-unicast``, like the IPv6 VPN example under
+:clicmd:`nexthop vpn export A.B.C.D|X:X::X:X`.
 
 .. _bgp-l3vpn-vrfs:
 
@@ -4049,6 +4078,28 @@ address-family:
    Specifies an optional nexthop value to be assigned to a route exported from
    the current unicast VRF to VPN. If left unspecified, the nexthop will be set
    to 0.0.0.0 or 0:0::0:0 (self).
+
+   When this router announces IPv6 VPN routes with itself as the nexthop over
+   an IPv4 BGP session, it sends the IPv4-mapped IPv6 address
+   ``::ffff:A.B.C.D`` of the session's local IPv4 address, as :rfc:`4659`
+   specifies for IPv6 VPN routes carried over IPv4 MPLS LSPs. Routes carrying
+   an SRv6 SID keep an IPv6 nexthop. To announce a global IPv6 nexthop
+   instead, for example over IPv6 MPLS LSPs, set it with an outbound
+   route-map:
+
+   .. code-block:: frr
+
+      route-map VPNV6-NH permit 10
+       set ipv6 next-hop global 2001:db8:ff::1
+      exit
+      !
+      router bgp 65000
+       address-family ipv6 vpn
+        neighbor 192.0.2.2 route-map VPNV6-NH out
+       exit-address-family
+      exit
+
+   :ref:`bgp-labeled-unicast` describes the same behaviour for 6PE.
 
 .. clicmd:: route-map vpn import|export MAP
 
@@ -4633,7 +4684,7 @@ route with gateway IP.
 1. CLI to add gateway IP while generating EVPN type-5 route from a BGP IPv4/IPv6
 prefix:
 
-.. clicmd:: advertise <ipv4|ipv6> unicast [gateway-ip] [route-map RMAP_NAME] [skip-evpn-imported]
+.. clicmd:: advertise <ipv4|ipv6> unicast [gateway-ip] [route-map RMAP_NAME] [skip-evpn-imported] [reoriginate]
 
 When this CLI is configured for a BGP vrf under L2VPN EVPN address family, EVPN
 type-5 routes are generated for BGP prefixes in the vrf.
@@ -4653,6 +4704,16 @@ unicast route as a Type-5 route when its ultimate VRF-leak import parent is in
 the EVPN table. This prevents an EVPN-origin route leaked between VRFs from
 being re-exported into EVPN.
 
+By default, the routes that the vrf imports from L3VPN peers are also
+re-originated as type-5 routes, which makes the router a gateway between a
+L3VPN domain and an EVPN VXLAN domain. In the other direction, the routes that
+the vrf imports from EVPN are exported to VPN. The ``no advertise <ipv4|ipv6>
+unicast reoriginate`` command stops the re-origination in both directions, and
+the ``reoriginate`` keyword enables it again. The routes imported from a local
+vrf through VPN are not concerned. Without L3VNI in the vrf, this command
+advertises no route: ``advertise <ipv4|ipv6> vpn reoriginate`` in the EVPN
+instance re-originates the routes that the vrf imports from L3VPN peers.
+
 The ``gateway-ip``, ``route-map`` and ``skip-evpn-imported`` keywords are
 additive: each one is configured by naming it, and omitting it from a later
 command leaves it as it was. So ``advertise ipv4 unicast route-map RMAP_NAME``
@@ -4665,6 +4726,8 @@ individually, without disabling type-5 export, using the matching no form:
 
 .. clicmd:: no advertise <ipv4|ipv6> unicast skip-evpn-imported
 
+.. clicmd:: no advertise <ipv4|ipv6> unicast reoriginate
+
 Removing ``gateway-ip`` returns the vrf to exporting only the best path for
 each prefix, without an overlay index. Removing ``route-map`` requires the
 configured route-map name, and re-exports the prefixes without any filtering.
@@ -4676,7 +4739,7 @@ above, use the no form without any keyword:
 
 VPN routes can also be advertised as EVPN type-5 routes:
 
-.. clicmd:: advertise <ipv4|ipv6> vpn [route-map RMAP_NAME]
+.. clicmd:: advertise <ipv4|ipv6> vpn [route-map RMAP_NAME] [reoriginate]
 
 When this CLI is configured under the L2VPN EVPN address family, selected
 IPv4/IPv6 VPN routes are exported to EVPN as type-5 routes. EVPN export route
@@ -4685,6 +4748,20 @@ If the VPN route carries an SRv6 L3 service attribute, the SRv6 SID is
 propagated to the EVPN type-5 route. The ``gateway-ip`` overlay index is only
 supported with ``advertise <ipv4|ipv6> unicast`` and cannot be used with the
 ``vpn`` form.
+
+Only the VPN routes exported from a local VRF are advertised. With
+``reoriginate``, a VRF without L3VNI also re-originates the routes it imports
+from VPN peers, as type-5 routes with its VPN export RD, route-targets and
+SRv6 SID. In the other direction, the VRF re-originates the routes it
+imports from EVPN as VPN routes with its VPN export RD, route-targets and MPLS
+label, without SRv6 SID, and the VPN routes imported from EVPN are not
+advertised to the VPN peers. This makes the router a gateway between a L3VPN
+MPLS domain and an EVPN SRv6 domain. The ``reoriginate`` keyword is only
+supported in the EVPN instance. The VRF needs a ``sid vpn export``
+configuration for the EVPN direction, and a ``label vpn export``
+configuration for the L3VPN direction. Re-origination is disabled with:
+
+.. clicmd:: no advertise <ipv4|ipv6> vpn reoriginate
 
 2. Add gateway IP to EVPN type-5 route using a route-map:
 
@@ -4998,7 +5075,7 @@ command in order to track routes by the route prefix.
       then advertise the route specified by the advertise-map command.
 
    2. If a route prefix is present in the output of non-exist-map command,
-      then do not advertise the route specified by the addvertise-map command.
+      then do not advertise the route specified by the advertise-map command.
 
 ``exist-map``
    1. If a route prefix is present in the output of exist-map command,
@@ -5011,17 +5088,17 @@ This feature is useful when some prefixes are advertised to one of its peers
 only if the information from the other peer is not present (due to failure in
 peering session or partial reachability etc).
 
-The conditional BGP announcements are sent in addition to the normal
-announcements that a BGP router sends to its peer.
+For routes that match the advertise-map, conditional advertisement applies:
+the route is advertised with the attributes set by the advertise-map when the
+condition is met, and suppressed when it is not.  The outbound route-map is
+not applied to these routes.  Routes that do not match the advertise-map are
+unaffected and go through the normal outbound route-map policy.
 
-The conditional advertisement process is triggered by the BGP scanner process,
-which runs every 60 by default. This means that the maximum time for the
-conditional advertisement to take effect is the value of the process timer.
-
-As an optimization, while the process always runs on each timer expiry, it
-determines whether or not the conditional advertisement policy or the routing
-table has changed; if neither have changed, no processing is necessary and the
-scanner exits early.
+The condition (exist-map or non-exist-map) is evaluated per update-group by a
+periodic timer that runs every 60 seconds by default.  When the condition
+result changes, an outbound route re-evaluation is triggered for the affected
+update-group, identical to an outbound policy change, so that routes are
+re-advertised or withdrawn accordingly.
 
 .. clicmd:: neighbor A.B.C.D advertise-map NAME [exist-map|non-exist-map] NAME
 
@@ -6320,6 +6397,10 @@ A cluster is a collection of route reflectors and their clients, and is used
 by route reflectors to avoid looping.
 
 .. clicmd:: bgp cluster-id A.B.C.D
+
+:rfc:`4456` does not limit the length of the CLUSTER_LIST attribute. FRR
+accepts up to 64 cluster IDs; a route received with a longer CLUSTER_LIST is
+treated as withdrawn and an error is logged.
 
 .. clicmd:: bgp no-rib
 
