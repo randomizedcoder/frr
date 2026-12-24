@@ -50,6 +50,7 @@
 #include "zebra/zebra_errors.h"
 #include "zebra/zebra_mlag.h"
 #include "zebra/connected.h"
+#include "zebra/zebra_mroute.h"
 #include "zebra/zebra_opaque.h"
 #include "zebra/zebra_srte.h"
 #include "zebra/zebra_srv6.h"
@@ -68,6 +69,7 @@ static void zserv_encode_interface(struct stream *s, struct interface *ifp)
 
 	stream_put(s, ifp->name, IFNAMSIZ);
 	stream_putl(s, ifp->ifindex);
+	stream_putl(s, ifp->vif_index);
 	stream_putc(s, ifp->status);
 	stream_putq(s, ifp->flags);
 	stream_putc(s, ifp->ptm_enable);
@@ -801,6 +803,9 @@ static int route_notify_internal(const struct prefix *p,
 	struct prefix src_dummy = {};
 
 	client = zserv_find_client(type, instance);
+	if (client && note == ZAPI_ROUTE_FAIL_INSTALL)
+		client->route_fail_install_cnt++;
+
 	if (!client || !client->notify_owner) {
 		if (IS_ZEBRA_DEBUG_PACKET) {
 			struct vrf *vrf = vrf_lookup_by_id(vrf_id);
@@ -2459,11 +2464,8 @@ static void zread_router_id_add(ZAPI_HANDLER_ARGS)
 	 * tell the upper level protocol about it yet.
 	 */
 	memset(&zero, 0, sizeof(zero));
-	if ((p.family == AF_INET && p.u.prefix4.s_addr == INADDR_ANY)
-	    || (p.family == AF_INET6
-		&& memcmp(&p.u.prefix6, &zero.u.prefix6,
-			  sizeof(struct in6_addr))
-			   == 0))
+	if ((p.family == AF_INET && p.u.prefix4.s_addr == INADDR_ANY) ||
+	    (p.family == AF_INET6 && IPV6_ADDR_CMP(&p.u.prefix6, &zero.u.prefix6) == 0))
 		return;
 
 	zsend_router_id_update(client, afi, &p, zvrf_id(zvrf));
@@ -4254,6 +4256,7 @@ void (*const zserv_handlers[])(ZAPI_HANDLER_ARGS) = {
 	[ZEBRA_TC_CLASS_DELETE] = zread_tc_class,
 	[ZEBRA_TC_FILTER_ADD] = zread_tc_filter,
 	[ZEBRA_TC_FILTER_DELETE] = zread_tc_filter,
+	[ZEBRA_MROUTE_EVENT] = zmroute_event,
 };
 
 /*

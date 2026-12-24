@@ -1926,60 +1926,66 @@ DEFUN (no_router_bgp,
 		if (bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT) {
 			struct listnode *node, *nnode;
 			struct bgp *tmp_bgp;
+			bool auto_tenant;
 
 			for (ALL_LIST_ELEMENTS(bm->bgp, node, nnode, tmp_bgp)) {
 				if (tmp_bgp->inst_type != BGP_INSTANCE_TYPE_VRF)
 					continue;
 
-				if (CHECK_FLAG(tmp_bgp->vrf_flags,
-					       BGP_VRF_AUTO)) {
-					bgp_delete(tmp_bgp);
+				/* The instances auto-created for an L3VNI
+				 * go with the EVPN instance: deleted below
+				 * when this is the one, otherwise they
+				 * stay, and only what they import from or
+				 * export to the VPN RIBs of this instance
+				 * counts as a dependency.
+				 */
+				auto_tenant = CHECK_FLAG(tmp_bgp->vrf_flags, BGP_VRF_AUTO);
+				if (auto_tenant && bgp == bgp_get_evpn())
 					continue;
-				}
 
-				if (CHECK_FLAG(
-					    tmp_bgp->af_flags[AFI_IP]
-							     [SAFI_UNICAST],
-					    BGP_CONFIG_MPLSVPN_TO_VRF_IMPORT) ||
-				    CHECK_FLAG(
-					    tmp_bgp->af_flags[AFI_IP6]
-							     [SAFI_UNICAST],
-					    BGP_CONFIG_MPLSVPN_TO_VRF_IMPORT) ||
-				    CHECK_FLAG(
-					    tmp_bgp->af_flags[AFI_IP]
-							     [SAFI_UNICAST],
-					    BGP_CONFIG_VRF_TO_MPLSVPN_EXPORT) ||
-				    CHECK_FLAG(
-					    tmp_bgp->af_flags[AFI_IP6]
-							     [SAFI_UNICAST],
-					    BGP_CONFIG_VRF_TO_MPLSVPN_EXPORT) ||
-				    CHECK_FLAG(tmp_bgp->af_flags[AFI_IP]
-								[SAFI_UNICAST],
+				if (CHECK_FLAG(tmp_bgp->af_flags[AFI_IP][SAFI_UNICAST],
+					       BGP_CONFIG_MPLSVPN_TO_VRF_IMPORT) ||
+				    CHECK_FLAG(tmp_bgp->af_flags[AFI_IP6][SAFI_UNICAST],
+					       BGP_CONFIG_MPLSVPN_TO_VRF_IMPORT) ||
+				    CHECK_FLAG(tmp_bgp->af_flags[AFI_IP][SAFI_UNICAST],
+					       BGP_CONFIG_VRF_TO_MPLSVPN_EXPORT) ||
+				    CHECK_FLAG(tmp_bgp->af_flags[AFI_IP6][SAFI_UNICAST],
+					       BGP_CONFIG_VRF_TO_MPLSVPN_EXPORT) ||
+				    CHECK_FLAG(tmp_bgp->af_flags[AFI_IP][SAFI_UNICAST],
 					       BGP_CONFIG_VRF_TO_VRF_EXPORT) ||
-				    CHECK_FLAG(tmp_bgp->af_flags[AFI_IP6]
-								[SAFI_UNICAST],
+				    CHECK_FLAG(tmp_bgp->af_flags[AFI_IP6][SAFI_UNICAST],
 					       BGP_CONFIG_VRF_TO_VRF_EXPORT) ||
 				    (bgp == bgp_get_evpn() &&
-				     (CHECK_FLAG(
-					      tmp_bgp->af_flags[AFI_L2VPN]
-							       [SAFI_EVPN],
-					      BGP_L2VPN_EVPN_ADV_IPV4_UNICAST) ||
-				      CHECK_FLAG(
-					      tmp_bgp->af_flags[AFI_L2VPN]
-							       [SAFI_EVPN],
-					      BGP_L2VPN_EVPN_ADV_IPV4_UNICAST_GW_IP) ||
-				      CHECK_FLAG(
-					      tmp_bgp->af_flags[AFI_L2VPN]
-							       [SAFI_EVPN],
-					      BGP_L2VPN_EVPN_ADV_IPV6_UNICAST) ||
-				      CHECK_FLAG(
-					      tmp_bgp->af_flags[AFI_L2VPN]
-							       [SAFI_EVPN],
-					      BGP_L2VPN_EVPN_ADV_IPV6_UNICAST_GW_IP))) ||
-				    (tmp_bgp->l3vni)) {
+				     (CHECK_FLAG(tmp_bgp->af_flags[AFI_L2VPN][SAFI_EVPN],
+						 BGP_L2VPN_EVPN_ADV_IPV4_UNICAST) ||
+				      CHECK_FLAG(tmp_bgp->af_flags[AFI_L2VPN][SAFI_EVPN],
+						 BGP_L2VPN_EVPN_ADV_IPV4_UNICAST_GW_IP) ||
+				      CHECK_FLAG(tmp_bgp->af_flags[AFI_L2VPN][SAFI_EVPN],
+						 BGP_L2VPN_EVPN_ADV_IPV6_UNICAST) ||
+				      CHECK_FLAG(tmp_bgp->af_flags[AFI_L2VPN][SAFI_EVPN],
+						 BGP_L2VPN_EVPN_ADV_IPV6_UNICAST_GW_IP))) ||
+				    (!auto_tenant && tmp_bgp->l3vni)) {
 					vty_out(vty,
 						"%% Cannot delete default BGP instance. Dependent VRF instances exist\n");
 					return CMD_WARNING_CONFIG_FAILED;
+				}
+			}
+
+			/* Delete the L3VNI of the auto-created instances,
+			 * which releases the reference it holds on its VTEP
+			 * IP in the tunnel IP table of the EVPN instance,
+			 * and deletes the instance with it, now that the
+			 * command is known to succeed.
+			 */
+			if (bgp == bgp_get_evpn()) {
+				for (ALL_LIST_ELEMENTS(bm->bgp, node, nnode, tmp_bgp)) {
+					if (tmp_bgp->inst_type != BGP_INSTANCE_TYPE_VRF ||
+					    !CHECK_FLAG(tmp_bgp->vrf_flags, BGP_VRF_AUTO))
+						continue;
+					if (!tmp_bgp->l3vni ||
+					    bgp_evpn_local_l3vni_del(tmp_bgp->l3vni,
+								     tmp_bgp->vrf_id))
+						bgp_delete(tmp_bgp);
 				}
 			}
 		}
@@ -4699,24 +4705,46 @@ DEFUN (no_bgp_bestpath_aspath_confed,
 /* "bgp bestpath as-path multipath-relax" configuration.  */
 DEFUN (bgp_bestpath_aspath_multipath_relax,
        bgp_bestpath_aspath_multipath_relax_cmd,
-       "bgp bestpath as-path multipath-relax [<as-set|no-as-set>]",
+       "bgp bestpath as-path multipath-relax [no-as-set]",
        BGP_STR
        "Change the default bestpath selection\n"
        "AS-path attribute\n"
        "Allow load sharing across routes that have different AS paths (but same length)\n"
-       "Generate an AS_SET\n"
        "Do not generate an AS_SET\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
-	int idx = 0;
-	SET_FLAG(bgp->flags, BGP_FLAG_ASPATH_MULTIPATH_RELAX);
 
 	/* no-as-set is now the default behavior so we can silently
 	 * ignore it */
-	if (argv_find(argv, argc, "as-set", &idx))
-		SET_FLAG(bgp->flags, BGP_FLAG_MULTIPATH_RELAX_AS_SET);
-	else
-		UNSET_FLAG(bgp->flags, BGP_FLAG_MULTIPATH_RELAX_AS_SET);
+	SET_FLAG(bgp->flags, BGP_FLAG_ASPATH_MULTIPATH_RELAX);
+	UNSET_FLAG(bgp->flags, BGP_FLAG_MULTIPATH_RELAX_AS_SET);
+
+	bgp_recalculate_all_bestpaths(bgp);
+
+	return CMD_SUCCESS;
+}
+
+#if CONFDATE > 20271202
+CPP_NOTICE("Remove `bgp bestpath as-path multipath-relax as-set` command")
+#endif
+/* Deprecated on 2026-12-02 */
+DEFUN_ATTR(bgp_bestpath_aspath_multipath_relax_as_set,
+	   bgp_bestpath_aspath_multipath_relax_as_set_cmd,
+	   "bgp bestpath as-path multipath-relax as-set",
+	   BGP_STR
+	   "Change the default bestpath selection\n"
+	   "AS-path attribute\n"
+	   "Allow load sharing across routes that have different AS paths (but same length)\n"
+	   "Generate an AS_SET\n",
+	   CMD_ATTR_DEPRECATED | CMD_ATTR_HIDDEN)
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	vty_out(vty,
+		"%% \"bgp bestpath as-path multipath-relax as-set\" is deprecated (RFC 9774), and has no effect with \"bgp reject-as-sets\"\n");
+
+	SET_FLAG(bgp->flags, BGP_FLAG_ASPATH_MULTIPATH_RELAX);
+	SET_FLAG(bgp->flags, BGP_FLAG_MULTIPATH_RELAX_AS_SET);
 
 	bgp_recalculate_all_bestpaths(bgp);
 
@@ -9311,11 +9339,9 @@ ALIAS_HIDDEN(no_neighbor_filter_list, no_neighbor_filter_list_hidden_cmd,
 	     "Filter outgoing routes\n")
 
 /* Set advertise-map to the peer. */
-static int peer_advertise_map_set_vty(struct vty *vty, const char *ip_str,
-				      afi_t afi, safi_t safi,
-				      const char *advertise_str,
-				      const char *condition_str, bool condition,
-				      bool set)
+static int peer_advertise_map_set_vty(struct vty *vty, const char *ip_str, afi_t afi, safi_t safi,
+				      const char *advertise_str, const char *condition_str,
+				      bool is_exist_map, bool set)
 {
 	int ret = CMD_WARNING_CONFIG_FAILED;
 	struct peer *peer;
@@ -9330,13 +9356,11 @@ static int peer_advertise_map_set_vty(struct vty *vty, const char *ip_str,
 	advertise_map = route_map_lookup_warn_noexist(vty, advertise_str);
 
 	if (set)
-		ret = peer_advertise_map_set(peer, afi, safi, advertise_str,
-					     advertise_map, condition_str,
-					     condition_map, condition);
+		ret = peer_advertise_map_set(peer, afi, safi, advertise_str, advertise_map,
+					     condition_str, condition_map, is_exist_map);
 	else
-		ret = peer_advertise_map_unset(peer, afi, safi, advertise_str,
-					       advertise_map, condition_str,
-					       condition_map, condition);
+		ret = peer_advertise_map_unset(peer, afi, safi, advertise_str, advertise_map,
+					       condition_str, condition_map, is_exist_map);
 
 	return bgp_vty_return(vty, ret);
 }
@@ -9352,15 +9376,9 @@ DEFPY (bgp_condadv_period,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
-	struct listnode *node, *nnode = NULL;
-	struct peer *peer = NULL;
-
 	if (no) {
 		if (bgp->condition_check_period == DEFAULT_CONDITIONAL_ROUTES_POLL_TIME)
 			return CMD_SUCCESS;
-
-		for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer))
-			UNSET_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING);
 
 		bgp_conditional_adv_period_set(bgp, DEFAULT_CONDITIONAL_ROUTES_POLL_TIME);
 	} else {
@@ -9400,14 +9418,13 @@ DEFPY (neighbor_advertise_map,
        "Advertise routes only if prefixes in non-exist-map are not installed in BGP table\n"
        "Name of the exist or non exist map\n")
 {
-	bool condition = CONDITION_EXIST;
+	bool is_exist_map = true;
 
 	if (!strcmp(exist, "non-exist-map"))
-		condition = CONDITION_NON_EXIST;
+		is_exist_map = false;
 
-	return peer_advertise_map_set_vty(vty, neighbor, bgp_node_afi(vty),
-					  bgp_node_safi(vty), advertise_str,
-					  condition_str, condition, !no);
+	return peer_advertise_map_set_vty(vty, neighbor, bgp_node_afi(vty), bgp_node_safi(vty),
+					  advertise_str, condition_str, is_exist_map, !no);
 }
 
 ALIAS_HIDDEN(neighbor_advertise_map, neighbor_advertise_map_hidden_cmd,
@@ -16190,6 +16207,7 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 	int pfx_rcd_safi;
 	struct bgp_filter *filter;
 	struct peer_af *paf;
+	bool adv_condition_met;
 	char orf_pfx_name[BUFSIZ];
 	int orf_pfx_count;
 	json_object *json_af = NULL;
@@ -16202,6 +16220,15 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 	else
 		pfx_rcd_safi = safi;
 
+	/* condition_met is an update-group property stored on the representative
+	 * peer.  Read it from the representative if the peer is in a subgroup.
+	 */
+	paf = peer_af_find(p, afi, safi);
+	adv_condition_met =
+		(paf && PAF_SUBGRP(paf))
+			? SUBGRP_PEER(PAF_SUBGRP(paf))->filter[afi][safi].advmap.condition_met
+			: p->filter[afi][safi].advmap.condition_met;
+
 	if (use_json) {
 		json_addr = json_object_new_object();
 		json_af = json_object_new_object();
@@ -16211,7 +16238,6 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 			json_object_string_add(json_addr, "peerGroupMember",
 					       p->group->name);
 
-		paf = peer_af_find(p, afi, safi);
 		if (paf && PAF_SUBGRP(paf)) {
 			json_object_int_add(json_addr, "updateGroupId",
 					    PAF_UPDGRP(paf)->id);
@@ -16394,7 +16420,8 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 					json_addr, "defaultRouteMap",
 					p->default_rmap[afi][safi].name);
 
-			if (paf && PAF_SUBGRP(paf) && PAF_SUBGRP(paf)->default_originate_attr)
+			if (paf && PAF_SUBGRP(paf) &&
+			    bgp_default_originate_adj_attr(PAF_SUBGRP(paf)))
 				json_object_boolean_true_add(json_addr,
 							     "defaultSent");
 			else
@@ -16485,19 +16512,13 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 		if (filter->advmap.aname) {
 			json_advmap = json_object_new_object();
 			json_object_string_add(json_advmap, "condition",
-					       filter->advmap.condition
-						       ? "EXIST"
-						       : "NON_EXIST");
+					       filter->advmap.is_exist_map ? "EXIST" : "NON_EXIST");
 			json_object_string_add(json_advmap, "conditionMap",
 					       filter->advmap.cname);
 			json_object_string_add(json_advmap, "advertiseMap",
 					       filter->advmap.aname);
-			json_object_string_add(
-				json_advmap, "advertiseStatus",
-				filter->advmap.update_type ==
-						UPDATE_TYPE_ADVERTISE
-					? "Advertise"
-					: "Withdraw");
+			json_object_string_add(json_advmap, "advertiseStatus",
+					       adv_condition_met ? "Advertise" : "Withdraw");
 			json_object_object_add(json_addr, "advertiseMap",
 					       json_advmap);
 		}
@@ -16548,7 +16569,6 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 			vty_out(vty, "  %s peer-group member\n",
 				p->group->name);
 
-		paf = peer_af_find(p, afi, safi);
 		if (paf && PAF_SUBGRP(paf)) {
 			vty_out(vty, "  Update group %" PRIu64", subgroup %" PRIu64 "\n",
 				PAF_UPDGRP(paf)->id, PAF_SUBGRP(paf)->id);
@@ -16708,7 +16728,8 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 					p->default_rmap[afi][safi].map ? "*"
 								       : "",
 					p->default_rmap[afi][safi].name);
-			if (paf && PAF_SUBGRP(paf) && PAF_SUBGRP(paf)->default_originate_attr)
+			if (paf && PAF_SUBGRP(paf) &&
+			    bgp_default_originate_adj_attr(PAF_SUBGRP(paf)))
 				vty_out(vty, " default sent\n");
 			else
 				vty_out(vty, " default not sent\n");
@@ -16802,19 +16823,12 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 		if (filter->advmap.aname && filter->advmap.cname)
 			vty_out(vty,
 				"  Condition %s, Condition-map %s%s, Advertise-map %s%s, status: %s\n",
-				filter->advmap.condition ? "EXIST"
-							 : "NON_EXIST",
-				filter->advmap.cmap ? "*" : "",
-				filter->advmap.cname,
-				filter->advmap.amap ? "*" : "",
-				filter->advmap.aname,
-				filter->advmap.update_type ==
-						UPDATE_TYPE_ADVERTISE
-					? "Advertise"
-					: "Withdraw");
+				filter->advmap.is_exist_map ? "EXIST" : "NON_EXIST",
+				filter->advmap.cmap ? "*" : "", filter->advmap.cname,
+				filter->advmap.amap ? "*" : "", filter->advmap.aname,
+				adv_condition_met ? "Advertise" : "Withdraw");
 
 		/* Receive and sent prefix count, if available */
-		paf = peer_af_find(p, afi, safi);
 		if (paf && PAF_SUBGRP(paf))
 			vty_out(vty, "  %u accepted, %u sent prefixes, %u received duplicates\n",
 				p->pcount[afi][pfx_rcd_safi], PAF_SUBGRP(paf)->scount,
@@ -21592,8 +21606,8 @@ static void bgp_config_write_redistribute(struct vty *vty, struct bgp *bgp,
 		return;
 
 	for (i = 0; i < ZEBRA_ROUTE_MAX; i++) {
-		/* Redistribute BGP does not make sense.  */
-		if (i != ZEBRA_ROUTE_BGP) {
+		/* Skip BGP and the internal BGP-LS ZEBRA_ROUTE_ALL subscription. */
+		if (i != ZEBRA_ROUTE_BGP && i != ZEBRA_ROUTE_ALL) {
 			struct list *red_list;
 			struct listnode *node;
 			struct bgp_redist *red;
@@ -21656,11 +21670,11 @@ static bool peergroup_filter_check(struct peer *peer, afi_t afi, safi_t safi,
 	if (peer_group_active(peer)) {
 		/* This is required because the filter_override stores only the filter type.
 		 * To determine whether exist-map or non-exist-map is configured along with adv-map filter,
-		 * 'advmap.condition == direct' is evaluated where 'direct' should be passed appropriately by the caller */
+		 * 'advmap.is_exist_map == direct' is evaluated, where 'direct' should be passed appropriately by the caller */
 		if (type == PEER_FT_ADVERTISE_MAP) {
 			if (CHECK_FLAG(peer->filter_override[afi][safi][RMAP_OUT], type)) {
 				/* Only return true if the condition matches what we're checking for */
-				return (filter->advmap.condition == direct);
+				return (filter->advmap.is_exist_map == direct);
 			}
 			return false;
 		}
@@ -21680,9 +21694,8 @@ static bool peergroup_filter_check(struct peer *peer, afi_t afi, safi_t safi,
 	case PEER_FT_UNSUPPRESS_MAP:
 		return !!(filter->usmap.name);
 	case PEER_FT_ADVERTISE_MAP:
-		return !!(filter->advmap.aname
-			  && ((filter->advmap.condition == direct)
-			      && filter->advmap.cname));
+		return !!(filter->advmap.aname &&
+			  ((filter->advmap.is_exist_map == direct) && filter->advmap.cname));
 	default:
 		return false;
 	}
@@ -21899,14 +21912,12 @@ static void bgp_config_write_filter(struct vty *vty, struct peer *peer,
 			filter->usmap.name);
 
 	/* advertise-map : always applied in OUT direction*/
-	if (peergroup_filter_check(peer, afi, safi, PEER_FT_ADVERTISE_MAP,
-				   CONDITION_NON_EXIST))
+	if (peergroup_filter_check(peer, afi, safi, PEER_FT_ADVERTISE_MAP, false))
 		vty_out(vty,
 			"  neighbor %s advertise-map %s non-exist-map %s\n",
 			addr, filter->advmap.aname, filter->advmap.cname);
 
-	if (peergroup_filter_check(peer, afi, safi, PEER_FT_ADVERTISE_MAP,
-				   CONDITION_EXIST))
+	if (peergroup_filter_check(peer, afi, safi, PEER_FT_ADVERTISE_MAP, true))
 		vty_out(vty, "  neighbor %s advertise-map %s exist-map %s\n",
 			addr, filter->advmap.aname, filter->advmap.cname);
 
@@ -22424,11 +22435,10 @@ static void bgp_config_write_peer_af(struct vty *vty, struct bgp *bgp,
 		}
 	}
 
-	if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_DISABLE_ADDPATH_RX))
+	if (peergroup_af_flag_check(peer, afi, safi, PEER_FLAG_DISABLE_ADDPATH_RX))
 		vty_out(vty, "  neighbor %s disable-addpath-rx\n", addr);
 
-	if (CHECK_FLAG(peer->af_flags[afi][safi],
-		       PEER_FLAG_ADDPATH_RX_PATHS_LIMIT))
+	if (peergroup_af_flag_check(peer, afi, safi, PEER_FLAG_ADDPATH_RX_PATHS_LIMIT))
 		vty_out(vty, "  neighbor %s addpath-rx-paths-limit %u\n", addr,
 			peer->addpath_paths_limit[afi][safi].send);
 
@@ -24384,6 +24394,7 @@ void bgp_vty_init(void)
 
 	/* "bgp bestpath as-path multipath-relax" commands */
 	install_element(BGP_NODE, &bgp_bestpath_aspath_multipath_relax_cmd);
+	install_element(BGP_NODE, &bgp_bestpath_aspath_multipath_relax_as_set_cmd);
 	install_element(BGP_NODE, &no_bgp_bestpath_aspath_multipath_relax_cmd);
 
 	/* "bgp bestpath peer-type multipath-relax" commands */

@@ -1327,11 +1327,13 @@ static int isis_zebra_process_srv6_locator_internal(struct srv6_locator *locator
 		sr_debug("SRv6 locator (locator %s, prefix (%s:%u:%u)%pFX) set for IS-IS area %s",
 			 locator->name, ISIS_DEBUG_VRF(isis), &locator->prefix, area->area_tag);
 
-		if (area->srv6db.srv6_locator)
-			srv6_locator_free(area->srv6db.srv6_locator);
-
-		/* Store the locator in the IS-IS area */
-		area->srv6db.srv6_locator = srv6_locator_alloc(locator->name);
+		/*
+		 * Store the locator in the IS-IS area. The SIDs of the area
+		 * point to its locator, so an already known locator is updated
+		 * in place instead of being freed and allocated again.
+		 */
+		if (!area->srv6db.srv6_locator)
+			area->srv6db.srv6_locator = srv6_locator_alloc(locator->name);
 		srv6_locator_copy(area->srv6db.srv6_locator, locator);
 
 		/* Request SIDs from the locator */
@@ -1641,9 +1643,7 @@ static int isis_zebra_srv6_sid_notify(ZAPI_CALLBACK_ARGS)
 				frr_each (isis_area_adj_list, &area->adjacency_list, adj) {
 					/* Check if the End.X SID is for this adjacecny */
 					if (adj->ll_ipv6_count == 0 ||
-					    memcmp(&adj->ll_ipv6_addrs[0],
-						   &ctx.nh6,
-						   sizeof(struct in6_addr)) != 0)
+					    IPV6_ADDR_CMP(&adj->ll_ipv6_addrs[0], &ctx.nh6) != 0)
 						continue;
 
 					/* Remove old End.X SIDs, if any */

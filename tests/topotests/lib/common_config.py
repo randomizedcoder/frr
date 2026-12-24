@@ -7,6 +7,7 @@
 
 import functools
 import ipaddress
+import json
 import os
 import platform
 import socket
@@ -15,6 +16,7 @@ import sys
 import traceback
 import configparser
 from collections import OrderedDict
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta
 from functools import wraps
@@ -134,6 +136,37 @@ DEBUG_LOGS = {
 
 g_iperf_client_procs = {}
 g_iperf_server_procs = {}
+
+
+@contextmanager
+def cleanup_steps(context):
+    """Run named cleanup callbacks without masking an active test exception.
+
+    The yielded function accepts a description, callback, and its arguments.
+    An optional check predicate validates the callback's return value.
+    Failures are collected while later callbacks continue, then logged. They
+    raise AssertionError only when there is no exception already in progress.
+    """
+    test_failed = sys.exc_info()[0] is not None
+    errors = []
+
+    def run(description, callback, *args, check=None, **kwargs):
+        try:
+            result = callback(*args, **kwargs)
+            if check is not None and not check(result):
+                raise AssertionError(f"Unexpected result: {result!r}")
+            return result
+        except Exception as error:
+            errors.append(f"{description}: {error}")
+
+    try:
+        yield run
+    finally:
+        if errors:
+            message = f"{context} cleanup failed: " + "; ".join(errors)
+            logger.error(message)
+            if not test_failed and sys.exc_info()[0] is None:
+                raise AssertionError(message)
 
 
 def is_string(value):
@@ -1653,6 +1686,30 @@ def delete_address_on_interface(tgen, dut, name, ip_addr, vrf=None, netmask=None
         delete_address_on_interface_linux(tgen, dut, name, ip_addr, vrf, netmask)
 
 
+def get_interface_in_kernel(tgen, dut, name):
+    """
+    Return a kernel interface and its addresses in iproute2 JSON form.
+
+    The result is the object ``ip -j addr show dev <name>`` prints for the
+    interface. ``address`` is its link-layer address. ``addr_info`` is the
+    list of its addresses, each with ``family``, ``local``, ``prefixlen``
+    and ``scope``. ``valid_life_time`` and ``preferred_life_time`` are in
+    seconds, and a deprecated address has a ``preferred_life_time`` of 0.
+
+    The interface must already exist.
+
+    Parameters
+    ----------
+    * `tgen` : Topogen object
+    * `dut` : Device whose interface is read
+    * `name` : interface name
+    """
+
+    if not topotest.is_linux():
+        pytest.skip("Reading a kernel interface is implemented only on Linux")
+    return get_interface_in_kernel_linux(tgen, dut, name)
+
+
 def _kernel_interface_address(ip_addr, netmask):
     """Return an ipaddress interface for ip_addr and an optional netmask."""
     if not netmask:
@@ -1717,9 +1774,7 @@ def delete_interface_in_kernel_linux(tgen, dut, name):
     rnode.cmd_raises(cmd)
 
 
-def create_address_on_interface_linux(
-    tgen, dut, name, ip_addr, vrf=None, netmask=None
-):
+def create_address_on_interface_linux(tgen, dut, name, ip_addr, vrf=None, netmask=None):
     """Add an IP address to an existing Linux interface."""
 
     rnode = tgen.gears[dut]
@@ -1734,9 +1789,7 @@ def create_address_on_interface_linux(
         rnode.run(cmd)
 
 
-def delete_address_on_interface_linux(
-    tgen, dut, name, ip_addr, vrf=None, netmask=None
-):
+def delete_address_on_interface_linux(tgen, dut, name, ip_addr, vrf=None, netmask=None):
     """Remove an IP address from an existing Linux interface."""
 
     rnode = tgen.gears[dut]
@@ -1747,6 +1800,19 @@ def delete_address_on_interface_linux(
 
     if vrf:
         logger.debug("[DUT: %s]: %s VRF membership unchanged (vrf %s)", dut, name, vrf)
+
+
+def get_interface_in_kernel_linux(tgen, dut, name):
+    """Return what ``ip -j addr show`` prints for a Linux interface."""
+
+    rnode = tgen.gears[dut]
+    cmd = ["ip", "-j", "addr", "show", "dev", name]
+    logger.debug("[DUT: %s]: Running command: %s", dut, " ".join(cmd))
+    link = json.loads(rnode.cmd_raises(cmd))[0]
+
+    # iproute2 can print an empty entry in place of an address.
+    link["addr_info"] = [info for info in link.get("addr_info", []) if "local" in info]
+    return link
 
 
 def _freebsd_run(rnode, dut, args):
@@ -3263,9 +3329,86 @@ def addKernelRoute(
     return True
 
 
+def add_static_neighbor(
+    gear,
+    ip_addr,
+    lladdr,
+    dev,
+    nud="reachable",
+    netns=None,
+    extern_learn=False,
+    proto=None,
+):
+    """
+    Add a static kernel neighbor entry with 'ip neigh add'.
+
+    Parameters:
+    -----------
+    * `gear`: router or host to run the command on
+    * `ip_addr`: neighbor IP address (IPv4 or IPv6)
+    * `lladdr`: link-layer (MAC) address of the neighbor
+    * `dev`: interface the neighbor is reachable through
+    * `nud`: NUD state of the entry, or None to omit it (default "reachable")
+    * `netns`: optional netns or VRF netns to run the command in
+    * `extern_learn`: add the 'extern_learn' flag
+    * `proto`: optional protocol for the entry, e.g. "zebra"
+
+    returns:
+    --------
+    output of the command
+    """
+    cmd = "ip neigh add {} lladdr {} dev {}".format(ip_addr, lladdr, dev)
+    if nud:
+        cmd += " nud {}".format(nud)
+    if extern_learn:
+        cmd += " extern_learn"
+    if proto:
+        cmd += " proto {}".format(proto)
+    if netns:
+        cmd = "ip netns exec {} {}".format(netns, cmd)
+
+    logger.info("[{}]: Running command: [{}]".format(gear.name, cmd))
+    return gear.run(cmd)
+
+
+def delete_static_neighbor(
+    gear,
+    ip_addr,
+    dev,
+    netns=None,
+    check=False,
+):
+    """
+    Delete a kernel neighbor entry with 'ip neigh del'.
+
+    Parameters:
+    -----------
+    * `gear`: router or host to run the command on
+    * `ip_addr`: neighbor IP address (IPv4 or IPv6)
+    * `dev`: interface the neighbor is reachable through
+    * `netns`: optional netns or VRF netns to run the command in
+    * `check`: if True, raise an exception on non-zero exit status
+
+    returns:
+    --------
+    output of the command
+    """
+    cmd = "ip neigh del {} dev {}".format(ip_addr, dev)
+    if netns:
+        cmd = "ip netns exec {} {}".format(netns, cmd)
+
+    logger.info("[{}]: Running command: [{}]".format(gear.name, cmd))
+    run = gear.cmd_raises if check else gear.run
+    return run(cmd)
+
+
 def configure_vxlan(tgen, input_dict):
     """
-    Add and configure vxlan
+    Add or delete VXLAN interfaces.
+
+    Use ``dev`` to bind an underlay interface. Set ``assign_local_addr`` to
+    False to use ``local_addr`` as the tunnel source without assigning it to
+    the VXLAN interface.
 
     * `tgen`: tgen object
     * `input_dict` : data for vxlan config
@@ -3275,8 +3418,8 @@ def configure_vxlan(tgen, input_dict):
     input_dict= {
         "dcg2":{
             "vxlan":[{
-                "vxlan_name": "vxlan75100",
-                "vxlan_id": "75100",
+                "vxlan_name": ["vxlan75100"],
+                "vxlan_id": ["75100"],
                 "dstport": 4789,
                 "local_addr": "120.0.0.1",
                 "learning": "no",
@@ -3309,51 +3452,44 @@ def configure_vxlan(tgen, input_dict):
                 dstport = vxlan_dict.setdefault("dstport", None)
                 local_addr = vxlan_dict.setdefault("local_addr", None)
                 learning = vxlan_dict.setdefault("learning", None)
+                dev = vxlan_dict.get("dev")
+                assign_local_addr = vxlan_dict.get("assign_local_addr", True)
 
-                config_data = []
                 if vxlan_names and vxlan_ids:
                     for vxlan_name, vxlan_id in zip(vxlan_names, vxlan_ids):
                         cmd = "ip link"
 
                         if del_vxlan:
-                            cmd = "{} del {} type vxlan id {}".format(
-                                cmd, vxlan_name, vxlan_id
-                            )
+                            cmd = "{} del {}".format(cmd, vxlan_name)
                         else:
                             cmd = "{} add {} type vxlan id {}".format(
                                 cmd, vxlan_name, vxlan_id
                             )
 
-                        if dstport:
+                        if not del_vxlan and dstport:
                             cmd = "{} dstport {}".format(cmd, dstport)
 
-                        if local_addr:
-                            ip_cmd = "ip addr add {} dev {}".format(
-                                local_addr, vxlan_name
-                            )
-                            if del_vxlan:
-                                ip_cmd = "ip addr del {} dev {}".format(
-                                    local_addr, vxlan_name
-                                )
-
-                            config_data.append(ip_cmd)
-
+                        if not del_vxlan and local_addr:
                             cmd = "{} local {}".format(cmd, local_addr)
 
-                        if learning == "no":
+                        if not del_vxlan and dev:
+                            cmd = "{} dev {}".format(cmd, dev)
+
+                        if not del_vxlan and learning == "no":
                             cmd = "{} nolearning".format(cmd)
 
-                        elif learning == "yes":
+                        elif not del_vxlan and learning == "yes":
                             cmd = "{} learning".format(cmd)
 
-                        config_data.append(cmd)
-
                         try:
-                            for _cmd in config_data:
-                                logger.info("[DUT: %s]: Running command: %s", dut, _cmd)
-                                rnode.run(_cmd)
+                            logger.info("[DUT: %s]: Running command: %s", dut, cmd)
+                            rnode.cmd_raises(cmd)
+                            if not del_vxlan and local_addr and assign_local_addr:
+                                create_address_on_interface(
+                                    tgen, dut, vxlan_name, local_addr
+                                )
 
-                        except InvalidCLIError:
+                        except (InvalidCLIError, subprocess.CalledProcessError):
                             # Traceback
                             errormsg = traceback.format_exc()
                             logger.error(errormsg)
