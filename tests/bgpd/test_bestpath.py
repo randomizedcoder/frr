@@ -7,6 +7,7 @@ class TestBestpath(frrtest.TestMultiOut):
 
 
 TestBestpath.okfail("deterministic-med, MED cycle")
+TestBestpath.okfail("deterministic-med, two of three ASes tie on local-pref")
 TestBestpath.okfail("deterministic-med, only one AS left after withdrawal")
 TestBestpath.okfail("higher local-pref wins")
 TestBestpath.okfail("shorter AS path wins")

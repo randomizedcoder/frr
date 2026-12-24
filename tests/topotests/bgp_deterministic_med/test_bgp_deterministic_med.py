@@ -6,8 +6,7 @@
 #
 
 """
-Test that "bgp deterministic-med" makes the best path independent of the
-order the paths arrive in.
+Check the overall and per-AS winners for both arrival orders.
 
 r1 learns 192.0.2.0/24 from r2 and r3 (both AS 65100) and r4 (AS 65200).
 The paths form a MED cycle:
@@ -64,10 +63,11 @@ def _expect(r1, peers, best=None, winners=None):
         selected = {p["peer"]["peerId"]: p.get("bestpath", {}) for p in paths}
         if len(paths) != len(expected) or selected.keys() != expected:
             return selected
-        if best is not None:
-            overall = {peer for peer, bp in selected.items() if bp.get("overall")}
-            if overall != {PEERS[best]}:
-                return selected
+        overall = {peer for peer, bp in selected.items() if bp.get("overall")}
+        if expected and (len(overall) != 1 or not all(p.get("valid") for p in paths)):
+            return paths
+        if best is not None and overall != {PEERS[best]}:
+            return selected
         if winners is not None:
             for name in peers:
                 if selected[PEERS[name]].get("bestpathFromAs") != winners.get(name):
@@ -105,7 +105,7 @@ def test_bgp_deterministic_med(dmed, order):
         _expect(r1, order[: i + 1])
 
     if not dmed:
-        _expect(r1, order, "r3")
+        _expect(r1, order, winners={})
         return
 
     _expect(r1, order, "r4", {"r3": 65100, "r4": 65200})

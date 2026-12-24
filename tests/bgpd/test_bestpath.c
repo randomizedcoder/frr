@@ -93,6 +93,15 @@ static struct bestpath_case cases[] = {
 		.expected_best = 1,
 	},
 	{
+		.description = "deterministic-med, two of three ASes tie on local-pref",
+		.paths = { { .as = 65001, .lpref = 200, .med = MED_NONE },
+			   { .as = 65002, .lpref = 200, .med = MED_NONE },
+			   { .as = 65003, .lpref = 100, .med = MED_NONE } },
+		.npaths = 3, .remove = -1,
+		.flags = BGP_FLAG_DETERMINISTIC_MED,
+		.expected_best = 0,
+	},
+	{
 		.description = "deterministic-med, only one AS left after withdrawal",
 		.paths = { { .as = 65001, .med = 10, .rid = "2.2.2.2" },
 			   { .as = 65002, .med = 30, .rid = "3.3.3.3" },
@@ -289,7 +298,7 @@ static struct bestpath_case cases[] = {
 		.npaths = 5, .remove = -1, .maxpaths = 4,
 		.expected_best = 0, .expected_mpath_mask = 0xf,
 	},
-	/* After the withdraw, AS 65001 -> 1, AS 65002 -> 2; 2 wins on router-id. */
+	/* After withdrawal, path 2 beats path 1 on router ID. */
 	{
 		.description = "deterministic-med, AS winner removed",
 		.paths = { { .as = 65001, .med = 0, .rid = "1.1.1.1" },
@@ -308,7 +317,6 @@ static struct bestpath_case cases[] = {
 		.flags = BGP_FLAG_DETERMINISTIC_MED | BGP_FLAG_ASPATH_MULTIPATH_RELAX,
 		.expected_best = 0, .expected_mpath_mask = 0x5,
 	},
-	/* Locally originated paths compete with learned paths. */
 	{
 		.description = "deterministic-med, local path and iBGP paths",
 		.paths = { { .aspath = "", .med = MED_NONE, .local = true },
@@ -472,10 +480,7 @@ static bool same_neighbour_as(struct bgp_path_info *a, struct bgp_path_info *b)
 	       aspath_cmp_left_confed(a->attr->aspath, b->attr->aspath);
 }
 
-/*
- * With deterministic-med: of the paths preferred over every other eligible
- * path from the same neighbour AS, the one preferred over the others.
- */
+/* Pick each AS winner, then compare those winners. */
 static struct bgp_path_info *reference_best_dmed(struct bgp_dest *dest)
 {
 	struct bgp_path_info *winners[MAX_PATHS], *a, *b;

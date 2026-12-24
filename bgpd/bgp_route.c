@@ -3731,7 +3731,6 @@ void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 			bgp_path_info_set_flag(dest, new_select,
 					       BGP_PATH_DMED_SELECTED);
 
-			/* Compare only the winners of the neighbour AS groups. */
 			if (!dmed_best) {
 				dmed_best = new_select;
 				dmed_reason = group_reason;
@@ -4004,10 +4003,7 @@ void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 	}
 
 	if (!unsorted_items) {
-		/*
-		 * Pairwise MED comparisons can form a cycle. Keep the winner
-		 * at the head so the next run can find the previous best.
-		 */
+		/* Keep the winner at the head so the next pass finds the previous best. */
 		if (dmed_best) {
 			bgp_path_info_move_to_head(dest, dmed_best);
 			dmed_best->reason = dmed_reason;
