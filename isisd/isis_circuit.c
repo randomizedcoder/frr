@@ -50,6 +50,7 @@
 #include "isisd/isis_tx_queue.h"
 #include "isisd/isis_nb.h"
 #include "isisd/isis_ldp_sync.h"
+#include "isisd/isis_bfd.h"
 #include "isisd/isis_spf.h"
 
 DEFINE_MTYPE_STATIC(ISISD, ISIS_CIRCUIT, "ISIS circuit");
@@ -101,6 +102,7 @@ struct isis_circuit *isis_circuit_new(struct interface *ifp, const char *tag)
 
 	circuit = XCALLOC(MTYPE_ISIS_CIRCUIT, sizeof(struct isis_circuit));
 	isis_esn_peers_init(circuit);
+	isis_adj_flaps_init(circuit);
 
 	circuit->tag = XSTRDUP(MTYPE_ISIS_CIRCUIT, tag);
 
@@ -206,6 +208,7 @@ void isis_circuit_del(struct isis_circuit *circuit)
 	isis_lfa_excluded_ifaces_delete(circuit, ISIS_LEVEL2);
 
 	isis_esn_peers_fini(circuit);
+	isis_adj_flaps_fini(circuit);
 	list_delete(&circuit->ip_addrs);
 	list_delete(&circuit->ipv6_link);
 	list_delete(&circuit->ipv6_non_link);
@@ -1530,6 +1533,12 @@ void isis_circuit_af_set(struct isis_circuit *circuit, bool ip_router,
 		/* Leaked prefixes depend on the address families in use */
 		lsp_leak_l1_to_l2_check(area);
 	}
+
+	/*
+	 * The address family of the BFD sessions of the adjacencies is chosen
+	 * from the ones in use: choose it again.
+	 */
+	isis_bfd_circuit_cmd(circuit);
 }
 
 ferr_r isis_circuit_passive_set(struct isis_circuit *circuit, bool passive)

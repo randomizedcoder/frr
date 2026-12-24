@@ -50,7 +50,7 @@ DEFINE_MTYPE(ZEBRA, VLAN_CHANGE_ARR, "Vlan Change Array");
  * are made. The minor version (at least) should be updated when new APIs
  * are introduced.
  */
-static uint32_t zdplane_version = MAKE_FRRVERSION(4, 2, 0);
+static uint32_t zdplane_version = MAKE_FRRVERSION(4, 3, 0);
 
 /* Control for collection of extra interface info with route updates; a plugin
  * can enable the extra info via a dplane api.
@@ -190,6 +190,22 @@ struct dplane_route_info {
 	struct ipaddr zd_gateway;
 };
 
+/**
+ * Multicast route information for data plane.
+ */
+struct dplane_mroute_info {
+	struct ipaddr source;
+	struct ipaddr group;
+	uint32_t flags;
+	ifindex_t input;
+	size_t output_amount;
+	struct mroute_oif_list_head oif_list;
+	ifindex_t notif_idx;
+	int32_t spt_threshold;
+	struct ipaddr local;
+	struct ipaddr remote;
+};
+
 /*
  * Pseudowire info for the dataplane
  */
@@ -265,6 +281,9 @@ struct dplane_intf_info {
 	uint32_t txqlen;
 	uint32_t cchanges;
 
+	/* Virtual interface name (`IFLA_VIF`), empty when there is none */
+	char vif_name[IFNAMSIZ];
+
 	uint32_t metric;
 	uint32_t flags;
 	uint32_t change_flags;
@@ -334,6 +353,13 @@ struct dplane_neigh_info {
 	bool dp_static;
 	int l2_len;
 	union sockunion link_layer_ipv4;
+	/*
+	 * Access VLAN of the VxLAN interface, for EVPN VTEP (type-3) flood
+	 * entries. Only meaningful for DPLANE_OP_VTEP_ADD /
+	 * DPLANE_OP_VTEP_DELETE, and only non-zero when the bridge is
+	 * VLAN-aware.
+	 */
+	vlanid_t vid;
 };
 
 /*
@@ -551,6 +577,7 @@ struct zebra_dplane_ctx {
 	union {
 		struct dplane_route_info rinfo;
 		struct zebra_lsp lsp;
+		struct dplane_mroute_info mrinfo;
 		struct dplane_pw_info pw;
 		struct dplane_br_port_info br_port;
 		struct dplane_intf_info intf;
@@ -769,6 +796,9 @@ static struct zebra_dplane_globals {
 	_Atomic uint32_t dg_srv6_encap_srcaddr_set_in;
 	_Atomic uint32_t dg_srv6_encap_srcaddr_set_errors;
 
+	_Atomic uint32_t dg_mroutes_in;
+	_Atomic uint32_t dg_mroute_errors;
+
 	/* Dataplane pthread */
 	struct frr_pthread *dg_pthread;
 
@@ -814,10 +844,9 @@ static enum zebra_dplane_result mac_update_common(enum dplane_op_e op, const str
 						  const struct ipaddr *vtep_ip, bool sticky,
 						  uint32_t nhg_id, uint32_t update_flags);
 static enum zebra_dplane_result
-neigh_update_internal(enum dplane_op_e op, const struct interface *ifp,
-		      const void *link, int link_family,
-		      const struct ipaddr *ip, vni_t vni, uint32_t flags,
-		      uint16_t state, uint32_t update_flags, int protocol);
+neigh_update_internal(enum dplane_op_e op, const struct interface *ifp, const void *link,
+		      int link_family, const struct ipaddr *ip, vni_t vni, vlanid_t vid,
+		      uint32_t flags, uint16_t state, uint32_t update_flags, int protocol);
 
 /*
  * Public APIs
@@ -993,6 +1022,11 @@ static void dplane_ctx_free_internal(struct zebra_dplane_ctx *ctx)
 		}
 		break;
 
+	case DPLANE_OP_MROUTE_INSTALL:
+	case DPLANE_OP_MROUTE_DELETE:
+		mroute_oif_list_free_all(&ctx->u.mrinfo.oif_list);
+		break;
+
 	case DPLANE_OP_MAC_INSTALL:
 	case DPLANE_OP_MAC_DELETE:
 	case DPLANE_OP_NH_FDB_INSTALL:
@@ -1054,6 +1088,7 @@ static void dplane_ctx_free_internal(struct zebra_dplane_ctx *ctx)
 		break;
 	case DPLANE_OP_FDB_READ:
 	case DPLANE_OP_NEIGH_READ:
+	case DPLANE_OP_INTF_READ:
 	case DPLANE_OP_TC_QDISC_READ:
 	case DPLANE_OP_TC_QDISC_NOTIFY:
 	case DPLANE_OP_TUNNEL_NOTIFY:
@@ -1249,6 +1284,12 @@ const char *dplane_op2str(enum dplane_op_e op)
 	case DPLANE_OP_ROUTE_NOTIFY:
 		return "ROUTE_NOTIFY";
 
+	/* Multicast routes */
+	case DPLANE_OP_MROUTE_INSTALL:
+		return "MROUTE_INSTALL";
+	case DPLANE_OP_MROUTE_DELETE:
+		return "MROUTE_DELETE";
+
 	/* Nexthop update */
 	case DPLANE_OP_NH_INSTALL:
 		return "NH_INSTALL";
@@ -1385,6 +1426,8 @@ const char *dplane_op2str(enum dplane_op_e op)
 		return "FDB_READ";
 	case DPLANE_OP_NEIGH_READ:
 		return "NEIGH_READ";
+	case DPLANE_OP_INTF_READ:
+		return "INTF_READ";
 	case DPLANE_OP_TC_QDISC_READ:
 		return "TC_QDISC_READ";
 	case DPLANE_OP_TC_QDISC_NOTIFY:
@@ -3231,6 +3274,20 @@ uint32_t dplane_ctx_get_intf_txqlen(const struct zebra_dplane_ctx *ctx)
 	return ctx->u.intf.txqlen;
 }
 
+void dplane_ctx_set_intf_vif_name(struct zebra_dplane_ctx *ctx, const char *vif_name)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	strlcpy(ctx->u.intf.vif_name, vif_name ? vif_name : "", sizeof(ctx->u.intf.vif_name));
+}
+
+const char *dplane_ctx_get_intf_vif_name(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return ctx->u.intf.vif_name;
+}
+
 void dplane_ctx_set_intf_carrier_changes(struct zebra_dplane_ctx *ctx, uint32_t cchanges)
 {
 	DPLANE_CTX_VALID(ctx);
@@ -3581,6 +3638,13 @@ union sockunion dplane_ctx_neigh_get_link_layer_ipv4(const struct zebra_dplane_c
 	DPLANE_CTX_VALID(ctx);
 
 	return ctx->u.neigh.link_layer_ipv4;
+}
+
+vlanid_t dplane_ctx_neigh_get_vid(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return ctx->u.neigh.vid;
 }
 
 /* Accessor for GRE set */
@@ -4579,27 +4643,6 @@ int dplane_ctx_route_init(struct zebra_dplane_ctx *ctx, enum dplane_op_e op,
 
 		ctx->u.rinfo.nhe.id = nhe->id;
 		ctx->u.rinfo.nhe.old_id = 0;
-		/*
-		 * Check if the nhe is installed/queued before doing anything
-		 * with this route.
-		 *
-		 * If its a delete we only use the prefix anyway, so this only
-		 * matters for INSTALL/UPDATE.
-		 */
-		if (zebra_nhg_kernel_nexthops_enabled() &&
-		    (((op == DPLANE_OP_ROUTE_INSTALL) || (op == DPLANE_OP_ROUTE_UPDATE)) &&
-		     !CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_INSTALLED) &&
-		     !CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_QUEUED))) {
-			frrtrace(4, frr_zebra, dplane_ctx_route_kernel_nhg_not_ready, op, nhe->id,
-				 nhe->flags, re->vrf_id);
-			if (IS_ZEBRA_DEBUG_DPLANE_DETAIL || IS_ZEBRA_DEBUG_RIB_DETAILED)
-				zlog_debug("%s (%s:%u:%u)%pRN op %s nhg id %u flags 0x%x nh %pNHs not installed nor queued",
-					   __func__, zvrf_name(zvrf), re->vrf_id, re->table, rn,
-					   dplane_op2str(op), nhe->id, nhe->flags,
-					   nhe->nhg.nexthop);
-
-			return ENOENT;
-		}
 	}
 #endif /* HAVE_NETLINK */
 
@@ -5280,7 +5323,11 @@ static int dplane_update_enqueue(struct zebra_dplane_ctx *ctx)
 }
 
 /*
- * Utility that prepares a route update and enqueues it for processing
+ * Utility that prepares a route update and enqueues it for processing.
+ *
+ * This does not check that the kernel NHG used by the route is installed or
+ * queued. rib_install_kernel() does that before calling dplane_route_add() or
+ * dplane_route_update(), so a new caller of those must do the same.
  */
 static enum zebra_dplane_result
 dplane_route_update_internal(struct route_node *rn,
@@ -5731,6 +5778,24 @@ enum zebra_dplane_result dplane_nexthop_delete(struct nhg_hash_entry *nhe)
 }
 
 /*
+ * Init the EVPN-MH FDB (L2) nexthop / nexthop-group part of a context: a
+ * nexthop when `nh_cnt` is zero (with its `vtep_ip`), a group of `nh_cnt`
+ * nexthops otherwise.
+ */
+void dplane_fdb_nh_init(struct zebra_dplane_ctx *ctx, uint32_t id, const struct ipaddr *vtep_ip,
+			uint32_t nh_cnt, const struct nh_grp *nh_ids)
+{
+	ctx->u.fdb_nh.id = id;
+	if (vtep_ip)
+		ctx->u.fdb_nh.vtep_ip = *vtep_ip;
+	if (nh_cnt > ES_VTEP_MAX_CNT)
+		nh_cnt = ES_VTEP_MAX_CNT;
+	if (nh_cnt)
+		memcpy(ctx->u.fdb_nh.nh_grp, nh_ids, nh_cnt * sizeof(struct nh_grp));
+	ctx->u.fdb_nh.nh_grp_count = nh_cnt;
+}
+
+/*
  * Common helper to enqueue an EVPN-MH FDB (L2) nexthop / nexthop-group op.
  */
 static enum zebra_dplane_result fdb_nh_update_common(enum dplane_op_e op, uint32_t id,
@@ -5753,17 +5818,11 @@ static enum zebra_dplane_result fdb_nh_update_common(enum dplane_op_e op, uint32
 	zns = zvrf ? zvrf->zns : zebra_ns_lookup(NS_DEFAULT);
 	dplane_ctx_ns_init(ctx, zns, false);
 
-	ctx->u.fdb_nh.id = id;
-	if (vtep_ip)
-		ctx->u.fdb_nh.vtep_ip = *vtep_ip;
-	if (nh_cnt > ES_VTEP_MAX_CNT)
-		nh_cnt = ES_VTEP_MAX_CNT;
-	if (nh_cnt)
-		memcpy(ctx->u.fdb_nh.nh_grp, nh_ids, nh_cnt * sizeof(struct nh_grp));
-	ctx->u.fdb_nh.nh_grp_count = nh_cnt;
+	dplane_fdb_nh_init(ctx, id, vtep_ip, nh_cnt, nh_ids);
 
 	if (IS_ZEBRA_DEBUG_DPLANE_DETAIL)
-		zlog_debug("init fdb-nh ctx %s: id 0x%x cnt %u", dplane_op2str(op), id, nh_cnt);
+		zlog_debug("init fdb-nh ctx %s: id 0x%x cnt %u", dplane_op2str(op), id,
+			   ctx->u.fdb_nh.nh_grp_count);
 
 	ret = dplane_update_enqueue(ctx);
 
@@ -6313,12 +6372,14 @@ enum zebra_dplane_result dplane_intf_speed_get(const struct interface *ifp)
 
 /*
  * Enqueue vxlan/evpn mac add (or update).
+ *
+ * `skip_fpm`: only for the kernel, not the FPM (see `DPLANE_MAC_SKIP_FPM`).
  */
 enum zebra_dplane_result dplane_rem_mac_add(const struct interface *ifp,
 					    const struct interface *bridge_ifp, vlanid_t vid,
 					    const struct ethaddr *mac, vni_t vni,
 					    struct ipaddr *vtep_ip, bool sticky, uint32_t nhg_id,
-					    bool was_static)
+					    bool was_static, bool skip_fpm)
 {
 	enum zebra_dplane_result result;
 	uint32_t update_flags = 0;
@@ -6326,6 +6387,8 @@ enum zebra_dplane_result dplane_rem_mac_add(const struct interface *ifp,
 	update_flags |= DPLANE_MAC_REMOTE;
 	if (was_static)
 		update_flags |= DPLANE_MAC_WAS_STATIC;
+	if (skip_fpm)
+		update_flags |= DPLANE_MAC_SKIP_FPM;
 
 	/* Use common helper api */
 	result = mac_update_common(DPLANE_OP_MAC_INSTALL, ifp, bridge_ifp, vid,
@@ -6336,16 +6399,20 @@ enum zebra_dplane_result dplane_rem_mac_add(const struct interface *ifp,
 
 /*
  * Enqueue vxlan/evpn mac delete.
+ *
+ * `skip_fpm`: only for the kernel, not the FPM (see `DPLANE_MAC_SKIP_FPM`).
  */
 enum zebra_dplane_result dplane_rem_mac_del(const struct interface *ifp,
 					    const struct interface *bridge_ifp, vlanid_t vid,
 					    const struct ethaddr *mac, vni_t vni,
-					    struct ipaddr *vtep_ip)
+					    struct ipaddr *vtep_ip, bool skip_fpm)
 {
 	enum zebra_dplane_result result;
 	uint32_t update_flags = 0;
 
 	update_flags |= DPLANE_MAC_REMOTE;
+	if (skip_fpm)
+		update_flags |= DPLANE_MAC_SKIP_FPM;
 
 	/* Use common helper api */
 	result = mac_update_common(DPLANE_OP_MAC_DELETE, ifp, bridge_ifp, vid,
@@ -6357,16 +6424,27 @@ enum zebra_dplane_result dplane_rem_mac_del(const struct interface *ifp,
  * Enqueue the delete of the VXLAN device's own FDB entry for a remote MAC,
  * leaving the bridge's entries alone - used when the bridge's entry for the
  * MAC is already a local one.
+ *
+ * `vid` is the access VLAN the MAC was installed with: the kernel ignores it
+ * on a VXLAN device entry, but the FPM gets the entry with it. `nhg_id` is
+ * the next hop group an EVPN-MH MAC was installed with, instead of a VTEP.
+ * `skip_kernel`: the delete is not sent to the kernel, only to the other
+ * dataplane providers (FPM), which get it as the delete of the whole remote
+ * MAC (see `netlink_macfdb_update_ctx()`).
  */
 enum zebra_dplane_result dplane_rem_mac_net_del(const struct interface *ifp,
-						const struct interface *bridge_ifp,
+						const struct interface *bridge_ifp, vlanid_t vid,
 						const struct ethaddr *mac, vni_t vni,
-						const struct ipaddr *vtep_ip)
+						const struct ipaddr *vtep_ip, uint32_t nhg_id,
+						bool skip_kernel)
 {
 	uint32_t update_flags = DPLANE_MAC_REMOTE | DPLANE_MAC_SELF_ONLY;
 
-	return mac_update_common(DPLANE_OP_MAC_DELETE, ifp, bridge_ifp, 0, mac, vni, vtep_ip,
-				 false, 0, update_flags);
+	if (skip_kernel)
+		update_flags |= DPLANE_MAC_SKIP_KERNEL;
+
+	return mac_update_common(DPLANE_OP_MAC_DELETE, ifp, bridge_ifp, vid, mac, vni, vtep_ip,
+				 false, nhg_id, update_flags);
 }
 
 /*
@@ -6393,9 +6471,8 @@ enum zebra_dplane_result dplane_neigh_ip_update(enum dplane_op_e op,
 
 	update_flags = DPLANE_NEIGH_NO_EXTENSION;
 
-	result = neigh_update_internal(op, ifp, (const void *)link_ip,
-				       ipaddr_family(link_ip), ip, 0, 0, state,
-				       update_flags, protocol);
+	result = neigh_update_internal(op, ifp, (const void *)link_ip, ipaddr_family(link_ip), ip,
+				       0, 0, 0, state, update_flags, protocol);
 
 	return result;
 }
@@ -6499,6 +6576,8 @@ static enum zebra_dplane_result mac_update_common(enum dplane_op_e op, const str
 	/* Common init for the ctx */
 	dplane_mac_init(ctx, ifp, br_ifp, vid, mac, vni, vtep_ip, sticky,
 			nhg_id, update_flags);
+	if (CHECK_FLAG(update_flags, DPLANE_MAC_SKIP_KERNEL))
+		dplane_ctx_set_skip_kernel(ctx);
 
 	/* Enqueue for processing on the dplane pthread */
 	ret = dplane_update_enqueue(ctx);
@@ -6535,9 +6614,8 @@ enum zebra_dplane_result dplane_rem_neigh_add(const struct interface *ifp,
 	if (was_static)
 		update_flags |= DPLANE_NEIGH_WAS_STATIC;
 
-	result = neigh_update_internal(
-		DPLANE_OP_NEIGH_INSTALL, ifp, (const void *)mac, AF_ETHERNET,
-		ip, 0, flags, DPLANE_NUD_NOARP, update_flags, 0);
+	result = neigh_update_internal(DPLANE_OP_NEIGH_INSTALL, ifp, (const void *)mac, AF_ETHERNET,
+				       ip, 0, 0, flags, DPLANE_NUD_NOARP, update_flags, 0);
 
 	return result;
 }
@@ -6569,27 +6647,39 @@ enum zebra_dplane_result dplane_local_neigh_add(const struct interface *ifp,
 	if (set_router)
 		ntf |= DPLANE_NTF_ROUTER;
 
-	result = neigh_update_internal(DPLANE_OP_NEIGH_INSTALL, ifp,
-				       (const void *)mac, AF_ETHERNET, ip, 0,
-				       ntf, state, update_flags, 0);
+	result = neigh_update_internal(DPLANE_OP_NEIGH_INSTALL, ifp, (const void *)mac,
+				       AF_ETHERNET, ip, 0, 0, ntf, state, update_flags, 0);
 
 	return result;
+}
+
+/*
+ * Enqueue the removal of a neighbor zebra installed itself. Unlike
+ * `dplane_rem_neigh_delete()` it is not flagged remote: a dataplane
+ * provider only getting the EVPN remote neighbors (the FPM) leaves it out.
+ */
+enum zebra_dplane_result dplane_local_neigh_delete(const struct interface *ifp,
+						   const struct ipaddr *ip)
+{
+	return neigh_update_internal(DPLANE_OP_NEIGH_DELETE, ifp, NULL, AF_ETHERNET, ip, 0, 0, 0,
+				     0, DPLANE_NEIGH_NO_EXTENSION, 0);
 }
 
 /*
  * Enqueue evpn neighbor delete for the dataplane.
  */
 enum zebra_dplane_result dplane_rem_neigh_delete(const struct interface *ifp,
-					     const struct ipaddr *ip)
+						 const struct ipaddr *ip, bool skip_kernel)
 {
 	enum zebra_dplane_result result;
 	uint32_t update_flags = 0;
 
 	update_flags |= DPLANE_NEIGH_REMOTE;
+	if (skip_kernel)
+		update_flags |= DPLANE_NEIGH_SKIP_KERNEL;
 
-	result = neigh_update_internal(DPLANE_OP_NEIGH_DELETE, ifp, NULL,
-				       AF_ETHERNET, ip, 0, 0, 0, update_flags,
-				       0);
+	result = neigh_update_internal(DPLANE_OP_NEIGH_DELETE, ifp, NULL, AF_ETHERNET, ip, 0, 0, 0,
+				       0, update_flags, 0);
 
 	return result;
 }
@@ -6598,40 +6688,43 @@ enum zebra_dplane_result dplane_rem_neigh_delete(const struct interface *ifp,
  * Enqueue evpn VTEP add for the dataplane.
  */
 enum zebra_dplane_result dplane_vtep_add(const struct interface *ifp, const struct ipaddr *ip,
-					 vni_t vni)
+					 vni_t vni, vlanid_t vid, bool skip_kernel)
 {
 	enum zebra_dplane_result result;
 	struct ethaddr mac = { {0, 0, 0, 0, 0, 0} };
 
 	if (IS_ZEBRA_DEBUG_VXLAN)
-		zlog_debug("Install %pIA into flood list for VNI %u intf %s(%u)", ip, vni,
-			   ifp->name, ifp->ifindex);
+		zlog_debug("Install %pIA into flood list for VNI %u VLAN %u intf %s(%u)%s", ip,
+			   vni, vid, ifp->name, ifp->ifindex,
+			   skip_kernel ? " (not in the kernel)" : "");
 
 	frrtrace(4, frr_zebra, dplane_vtep_add_del, ifp, ip, vni, 1);
 
-	result = neigh_update_internal(DPLANE_OP_VTEP_ADD, ifp, &mac, AF_ETHERNET, ip, vni, 0, 0, 0,
-				       0);
+	result = neigh_update_internal(DPLANE_OP_VTEP_ADD, ifp, &mac, AF_ETHERNET, ip, vni, vid, 0,
+				       0, skip_kernel ? DPLANE_NEIGH_SKIP_KERNEL : 0, 0);
 
 	return result;
 }
 
 /*
- * Enqueue evpn VTEP add for the dataplane.
+ * Enqueue evpn VTEP delete for the dataplane.
  */
 enum zebra_dplane_result dplane_vtep_delete(const struct interface *ifp, const struct ipaddr *ip,
-					    vni_t vni)
+					    vni_t vni, vlanid_t vid, bool skip_kernel)
 {
 	enum zebra_dplane_result result;
 	struct ethaddr mac = { {0, 0, 0, 0, 0, 0} };
 
 	if (IS_ZEBRA_DEBUG_VXLAN)
-		zlog_debug("Uninstall %pIA from flood list for VNI %u intf %s(%u)", ip, vni,
-			   ifp->name, ifp->ifindex);
+		zlog_debug("Uninstall %pIA from flood list for VNI %u VLAN %u intf %s(%u)%s", ip,
+			   vni, vid, ifp->name, ifp->ifindex,
+			   skip_kernel ? " (not in the kernel)" : "");
 
 	frrtrace(4, frr_zebra, dplane_vtep_add_del, ifp, ip, vni, 2);
 
 	result = neigh_update_internal(DPLANE_OP_VTEP_DELETE, ifp, (const void *)&mac, AF_ETHERNET,
-				       ip, vni, 0, 0, 0, 0);
+				       ip, vni, vid, 0, 0,
+				       skip_kernel ? DPLANE_NEIGH_SKIP_KERNEL : 0, 0);
 
 	return result;
 }
@@ -6641,9 +6734,8 @@ enum zebra_dplane_result dplane_neigh_discover(const struct interface *ifp,
 {
 	enum zebra_dplane_result result;
 
-	result = neigh_update_internal(DPLANE_OP_NEIGH_DISCOVER, ifp, NULL,
-				       AF_ETHERNET, ip, 0, DPLANE_NTF_USE,
-				       DPLANE_NUD_INCOMPLETE, 0, 0);
+	result = neigh_update_internal(DPLANE_OP_NEIGH_DISCOVER, ifp, NULL, AF_ETHERNET, ip, 0, 0,
+				       DPLANE_NTF_USE, DPLANE_NUD_INCOMPLETE, 0, 0);
 
 	return result;
 }
@@ -6705,18 +6797,75 @@ enum zebra_dplane_result dplane_neigh_table_update(const struct interface *ifp,
 }
 
 /*
+ * Common init for neighbor update contexts (the caller sets the operation).
+ */
+static void dplane_neigh_init(struct zebra_dplane_ctx *ctx, const struct interface *ifp,
+			      const void *link, int link_family, const struct ipaddr *ip,
+			      vni_t vni, vlanid_t vid, uint32_t flags, uint16_t state,
+			      uint32_t update_flags, int protocol)
+{
+	struct zebra_ns *zns;
+
+	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
+	ctx->zd_vrf_id = ifp->vrf->vrf_id;
+	dplane_ctx_set_type(ctx, protocol);
+
+	zns = zebra_ns_lookup(ifp->vrf->vrf_id);
+	dplane_ctx_ns_init(ctx, zns, false);
+
+	strlcpy(ctx->zd_ifname, ifp->name, sizeof(ctx->zd_ifname));
+	ctx->zd_ifindex = ifp->ifindex;
+
+	/* Init the neighbor-specific data area */
+	memset(&ctx->u.neigh, 0, sizeof(ctx->u.neigh));
+
+	ctx->u.neigh.ip_addr = *ip;
+	if (link && link_family == AF_ETHERNET)
+		ctx->u.neigh.link.mac = *(const struct ethaddr *)link;
+	else if (link)
+		ctx->u.neigh.link.ip_addr = *(const struct ipaddr *)link;
+
+	ctx->u.neigh.flags = flags;
+	ctx->u.neigh.vni = vni;
+	ctx->u.neigh.vid = vid;
+	ctx->u.neigh.state = state;
+	ctx->u.neigh.update_flags = update_flags;
+}
+
+/*
+ * Helper api to init an empty or new context for a VTEP flood list update:
+ * the same context dplane_vtep_add()/dplane_vtep_delete() enqueue.
+ */
+void dplane_vtep_init(struct zebra_dplane_ctx *ctx, const struct interface *ifp,
+		      const struct ipaddr *ip, vni_t vni, vlanid_t vid)
+{
+	struct ethaddr mac = { { 0, 0, 0, 0, 0, 0 } };
+
+	dplane_neigh_init(ctx, ifp, &mac, AF_ETHERNET, ip, vni, vid, 0, 0, 0, 0);
+}
+
+/*
+ * Helper api to init an empty or new context for a remote neighbor add:
+ * the same context dplane_rem_neigh_add() enqueues.
+ */
+void dplane_rem_neigh_init(struct zebra_dplane_ctx *ctx, const struct interface *ifp,
+			   const struct ipaddr *ip, const struct ethaddr *mac, uint32_t flags)
+{
+	dplane_neigh_init(ctx, ifp, mac, AF_ETHERNET, ip, 0 /*vni*/, 0 /*vid*/, flags,
+			  DPLANE_NUD_NOARP, DPLANE_NEIGH_REMOTE, 0);
+}
+
+/*
  * Common helper api for neighbor updates
  */
 static enum zebra_dplane_result
-neigh_update_internal(enum dplane_op_e op, const struct interface *ifp,
-		      const void *link, const int link_family,
-		      const struct ipaddr *ip, vni_t vni, uint32_t flags,
-		      uint16_t state, uint32_t update_flags, int protocol)
+neigh_update_internal(enum dplane_op_e op, const struct interface *ifp, const void *link,
+		      const int link_family, const struct ipaddr *ip, vni_t vni, vlanid_t vid,
+		      uint32_t flags, uint16_t state, uint32_t update_flags, int protocol)
 {
 	enum zebra_dplane_result result = ZEBRA_DPLANE_REQUEST_FAILURE;
 	int ret;
 	struct zebra_dplane_ctx *ctx = NULL;
-	struct zebra_ns *zns;
 	const struct ethaddr *mac = NULL;
 	const struct ipaddr *link_ip = NULL;
 
@@ -6733,38 +6882,17 @@ neigh_update_internal(enum dplane_op_e op, const struct interface *ifp,
 			prefix_mac2str(mac, buf1, sizeof(buf1));
 		else
 			ipaddr2str(link_ip, buf1, sizeof(buf1));
-		zlog_debug("init neigh ctx %s: ifp %s, %s %s, ip %pIA",
+		zlog_debug("init neigh ctx %s: ifp %s, %s %s, ip %pIA, vni %u, vid %u",
 			   dplane_op2str(op), ifp->name,
-			   link_family == AF_ETHERNET ? "mac" : "link", buf1,
-			   ip);
+			   link_family == AF_ETHERNET ? "mac" : "link", buf1, ip, vni, vid);
 	}
 
 	ctx = dplane_ctx_alloc();
-
 	ctx->zd_op = op;
-	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
-	ctx->zd_vrf_id = ifp->vrf->vrf_id;
-	dplane_ctx_set_type(ctx, protocol);
-
-	zns = zebra_ns_lookup(ifp->vrf->vrf_id);
-	dplane_ctx_ns_init(ctx, zns, false);
-
-	strlcpy(ctx->zd_ifname, ifp->name, sizeof(ctx->zd_ifname));
-	ctx->zd_ifindex = ifp->ifindex;
-
-	/* Init the neighbor-specific data area */
-	memset(&ctx->u.neigh, 0, sizeof(ctx->u.neigh));
-
-	ctx->u.neigh.ip_addr = *ip;
-	if (mac)
-		ctx->u.neigh.link.mac = *mac;
-	else if (link_ip)
-		ctx->u.neigh.link.ip_addr = *link_ip;
-
-	ctx->u.neigh.flags = flags;
-	ctx->u.neigh.vni = vni;
-	ctx->u.neigh.state = state;
-	ctx->u.neigh.update_flags = update_flags;
+	dplane_neigh_init(ctx, ifp, link, link_family, ip, vni, vid, flags, state, update_flags,
+			  protocol);
+	if (CHECK_FLAG(update_flags, DPLANE_NEIGH_SKIP_KERNEL))
+		dplane_ctx_set_skip_kernel(ctx);
 
 	/* Enqueue for processing on the dplane pthread */
 	ret = dplane_update_enqueue(ctx);
@@ -7220,6 +7348,32 @@ enum zebra_dplane_result dplane_neigh_read_specific_ip(struct zebra_ns *zns,
 	return dplane_neigh_read_enqueue(zns, vlan_ifp->ifindex, ip);
 }
 
+enum zebra_dplane_result dplane_intf_read(struct zebra_ns *zns)
+{
+	enum zebra_dplane_result result = ZEBRA_DPLANE_REQUEST_FAILURE;
+	struct zebra_dplane_ctx *ctx;
+	int ret;
+
+	ctx = dplane_ctx_alloc();
+	ctx->zd_op = DPLANE_OP_INTF_READ;
+	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
+
+	dplane_ctx_ns_init(ctx, zns, false);
+
+#if defined(HAVE_NETLINK)
+	/* kernel_read_intf() sends a second dump with seq + 1. */
+	zns->netlink_dplane_out.seq++;
+#endif
+
+	ret = dplane_update_enqueue(ctx);
+	if (ret == AOK)
+		result = ZEBRA_DPLANE_REQUEST_QUEUED;
+	else
+		dplane_ctx_free(&ctx);
+
+	return result;
+}
+
 enum zebra_dplane_result dplane_tc_qdisc_read(struct zebra_ns *zns)
 {
 	enum zebra_dplane_result result = ZEBRA_DPLANE_REQUEST_FAILURE;
@@ -7439,6 +7593,11 @@ int dplane_show_helper(struct vty *vty, bool detailed)
 				    memory_order_relaxed);
 	vty_out(vty, "GRE set updates:       %"PRIu64"\n", incoming);
 	vty_out(vty, "GRE set errors:        %"PRIu64"\n", errs);
+
+	incoming = atomic_load_explicit(&zdplane_info.dg_mroutes_in, memory_order_relaxed);
+	errs = atomic_load_explicit(&zdplane_info.dg_mroute_errors, memory_order_relaxed);
+	vty_out(vty, "Mroute updates:        %" PRIu64 "\n", incoming);
+	vty_out(vty, "Mroute errors:         %" PRIu64 "\n", errs);
 	return CMD_SUCCESS;
 }
 
@@ -7883,6 +8042,13 @@ static void kernel_dplane_log_detail(struct zebra_dplane_ctx *ctx)
 			   ctx, dplane_op2str(dplane_ctx_get_op(ctx)));
 		break;
 
+	case DPLANE_OP_MROUTE_INSTALL:
+	case DPLANE_OP_MROUTE_DELETE:
+		zlog_debug("%u:SG(%pIA, %pIA) dplane mroute op %s", dplane_ctx_get_vrf(ctx),
+			   dplane_ctx_get_mroute_source(ctx), dplane_ctx_get_mroute_group(ctx),
+			   dplane_op2str(dplane_ctx_get_op(ctx)));
+		break;
+
 	case DPLANE_OP_NH_INSTALL:
 	case DPLANE_OP_NH_UPDATE:
 	case DPLANE_OP_NH_DELETE:
@@ -8071,6 +8237,7 @@ static void kernel_dplane_log_detail(struct zebra_dplane_ctx *ctx)
 		zlog_debug("Dplane %s, ns %u, ifindex %u", dplane_op2str(dplane_ctx_get_op(ctx)),
 			   dplane_ctx_get_ns(ctx)->ns_id, dplane_ctx_get_neigh_read_ifindex(ctx));
 		break;
+	case DPLANE_OP_INTF_READ:
 	case DPLANE_OP_TC_QDISC_READ:
 		zlog_debug("Dplane %s, ns %u", dplane_op2str(dplane_ctx_get_op(ctx)),
 			   dplane_ctx_get_ns(ctx)->ns_id);
@@ -8141,6 +8308,13 @@ static void kernel_dplane_handle_result(struct zebra_dplane_ctx *ctx)
 			}
 		}
 #endif /* HAVE_NETLINK */
+		break;
+
+	case DPLANE_OP_MROUTE_INSTALL:
+	case DPLANE_OP_MROUTE_DELETE:
+		if (res != ZEBRA_DPLANE_REQUEST_SUCCESS)
+			atomic_fetch_add_explicit(&zdplane_info.dg_mroute_errors, 1,
+						  memory_order_relaxed);
 		break;
 
 	case DPLANE_OP_NH_INSTALL:
@@ -8300,6 +8474,7 @@ static void kernel_dplane_handle_result(struct zebra_dplane_ctx *ctx)
 
 	case DPLANE_OP_FDB_READ:
 	case DPLANE_OP_NEIGH_READ:
+	case DPLANE_OP_INTF_READ:
 	case DPLANE_OP_TC_QDISC_READ:
 	case DPLANE_OP_TC_QDISC_NOTIFY:
 	case DPLANE_OP_TUNNEL_NOTIFY:
@@ -8340,6 +8515,13 @@ static void kernel_dplane_process_neigh_read(struct zebra_dplane_provider *prov,
 					     struct zebra_dplane_ctx *ctx)
 {
 	kernel_read_neigh(ctx);
+	dplane_provider_enqueue_out_ctx(prov, ctx);
+}
+
+static void kernel_dplane_process_intf_read(struct zebra_dplane_provider *prov,
+					    struct zebra_dplane_ctx *ctx)
+{
+	kernel_read_intf(ctx);
 	dplane_provider_enqueue_out_ctx(prov, ctx);
 }
 
@@ -8422,6 +8604,8 @@ static int kernel_dplane_process_func(struct zebra_dplane_provider *prov)
 			kernel_dplane_process_fdb_read(prov, ctx);
 		else if (dplane_ctx_get_op(ctx) == DPLANE_OP_NEIGH_READ)
 			kernel_dplane_process_neigh_read(prov, ctx);
+		else if (dplane_ctx_get_op(ctx) == DPLANE_OP_INTF_READ)
+			kernel_dplane_process_intf_read(prov, ctx);
 		else if (dplane_ctx_get_op(ctx) == DPLANE_OP_TC_QDISC_READ)
 			kernel_dplane_process_tc_qdisc_read(prov, ctx);
 		else if (dplane_ctx_get_op(ctx) == DPLANE_OP_INTF_SPEED_GET)
@@ -9255,4 +9439,131 @@ void zebra_dplane_init(int (*results_fp)(struct dplane_ctx_list_head *))
 {
 	zebra_dplane_init_internal();
 	zdplane_info.dg_results_cb = results_fp;
+}
+
+
+/*
+ * Multicast route functions.
+ */
+const struct ipaddr *dplane_ctx_get_mroute_source(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return &ctx->u.mrinfo.source;
+}
+
+const struct ipaddr *dplane_ctx_get_mroute_group(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return &ctx->u.mrinfo.group;
+}
+
+uint32_t dplane_ctx_get_mroute_flags(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return ctx->u.mrinfo.flags;
+}
+
+int32_t dplane_ctx_get_mroute_spt_threshold(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return ctx->u.mrinfo.spt_threshold;
+}
+
+ifindex_t dplane_ctx_get_mroute_if_input(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return ctx->u.mrinfo.input;
+}
+
+ifindex_t dplane_ctx_get_mroute_if_notif_idx(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return ctx->u.mrinfo.notif_idx;
+}
+
+void dplane_ctx_get_mroute_if_output(const struct zebra_dplane_ctx *ctx,
+				     const struct mroute_oif_list_head **output, size_t *amount)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	*output = &ctx->u.mrinfo.oif_list;
+	*amount = ctx->u.mrinfo.output_amount;
+}
+
+const struct ipaddr *dplane_ctx_get_mroute_local(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return &ctx->u.mrinfo.local;
+}
+
+const struct ipaddr *dplane_ctx_get_mroute_remote(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return &ctx->u.mrinfo.remote;
+}
+
+enum zebra_dplane_result dplane_mroute_enqueue(const struct mroute_args *args)
+{
+	enum zebra_dplane_result result = ZEBRA_DPLANE_REQUEST_FAILURE;
+	struct zebra_dplane_ctx *ctx;
+	const struct mroute_oif_arg *oif;
+	struct zebra_vrf *zvrf;
+	struct zebra_ns *zns;
+	int ret;
+
+	ctx = dplane_ctx_alloc();
+	ctx->zd_op = args->mroute_op;
+	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
+	ctx->zd_is_update = false;
+	ctx->zd_vrf_id = args->vrf_id;
+	/* Let the data plane know which VRF the route belongs to. */
+	zvrf = vrf_info_lookup(args->vrf_id);
+	if (zvrf)
+		ctx->zd_table_id = zvrf->table_id;
+
+	/*
+	 * The VRF namespace (netns VRF backend), falling back to the default
+	 * namespace if the VRF (or its namespace) got ripped out from under us.
+	 */
+	zns = (zvrf && zvrf->zns) ? zvrf->zns : zebra_ns_lookup(NS_DEFAULT);
+	dplane_ctx_ns_init(ctx, zns, false);
+
+	ctx->u.mrinfo.source = args->source;
+	ctx->u.mrinfo.group = args->group;
+	ctx->u.mrinfo.flags = args->flags;
+	ctx->u.mrinfo.input = args->input;
+	ctx->u.mrinfo.notif_idx = args->notif_idx;
+	ctx->u.mrinfo.spt_threshold = args->spt_threshold;
+	ctx->u.mrinfo.local = args->local;
+	ctx->u.mrinfo.remote = args->remote;
+	ctx->u.mrinfo.output_amount = args->output_amount;
+	mroute_oif_list_init(&ctx->u.mrinfo.oif_list);
+	for (oif = mroute_oif_list_const_first(&args->oif_list); oif;
+	     oif = mroute_oif_list_const_next(&args->oif_list, oif)) {
+		struct mroute_oif_arg *oif_copy = mroute_oif_arg_new(&ctx->u.mrinfo.oif_list);
+
+		oif_copy->index = oif->index;
+	}
+
+	/* Don't attempt to install in kernel. */
+	dplane_ctx_set_skip_kernel(ctx);
+
+	ret = dplane_update_enqueue(ctx);
+	atomic_fetch_add_explicit(&zdplane_info.dg_mroutes_in, 1, memory_order_relaxed);
+	if (ret == AOK)
+		result = ZEBRA_DPLANE_REQUEST_QUEUED;
+	else {
+		atomic_fetch_add_explicit(&zdplane_info.dg_mroute_errors, 1, memory_order_relaxed);
+		dplane_ctx_free(&ctx);
+	}
+
+	return result;
 }

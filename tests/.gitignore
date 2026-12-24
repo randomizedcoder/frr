@@ -4,6 +4,7 @@
 frr-northbound.proto
 frr_northbound*
 .pytest_cache
+/bfdd/test_bfdd_cli_xpath
 /bgpd/test_allowas_rmap
 /bgpd/test_aspath
 /bgpd/test_attr_parse
@@ -11,6 +12,7 @@ frr_northbound*
 /bgpd/test_bgp_ls_attr
 /bgpd/test_bgp_pbr
 /bgpd/test_bgp_table
+/bgpd/test_bgp_unaligned
 /bgpd/test_capability
 /bgpd/test_community
 /bgpd/test_ecommunity
@@ -28,6 +30,7 @@ frr_northbound*
 /isisd/test_isis_lspdb
 /isisd/test_isis_remove_excess_adjs
 /isisd/test_isis_spf
+/isisd/test_isis_te_show
 /isisd/test_isis_tlv_ext_reach
 /isisd/test_isis_vertex_queue
 /lib/cli/test_cli
@@ -55,6 +58,7 @@ frr_northbound*
 /lib/test_heavy_wq
 /lib/test_idalloc
 /lib/test_link_state
+/lib/test_ip_assembly
 /lib/test_memory
 /lib/test_mgmt_msg
 /lib/test_mgmt_msg_send

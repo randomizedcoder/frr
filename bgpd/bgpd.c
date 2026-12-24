@@ -72,6 +72,7 @@
 #include "bgpd/bgp_io.h"
 #include "bgpd/bgp_ecommunity.h"
 #include "bgpd/bgp_flowspec.h"
+#include "bgpd/bgp_label.h"
 #include "bgpd/bgp_labelpool.h"
 #include "bgpd/bgp_pbr.h"
 #include "bgpd/bgp_addpath.h"
@@ -363,6 +364,14 @@ static int bgp_router_id_set(struct bgp *bgp, const struct in_addr *id,
 
 	vpn_handle_router_id_update(bgp, false, is_config);
 
+	/*
+	 * The aggregate routes have the router id in their AGGREGATOR attribute.
+	 * Install them again. Keep this call after the RD updates above: an
+	 * aggregate route is exported when it is installed, and it must be
+	 * exported with the new RD.
+	 */
+	bgp_aggregate_router_id_update(bgp);
+
 	if (bgp->ls_info && bgp->ls_info->enable_distribution)
 		bgp_ls_export_bgp_topology(bgp);
 
@@ -507,7 +516,7 @@ void bm_wait_for_fib_set(bool set, uint16_t adv_delay)
 			 * marking them STALE. Routes need a fresh Zebra round-trip to
 			 * set FIB_INSTALLED correctly.
 			 */
-			UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+			UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 		}
 	}
 }
@@ -602,7 +611,7 @@ void bgp_suppress_fib_pending_set(struct bgp *bgp, bool set, uint16_t adv_delay)
 		 * marking them STALE. Routes need a fresh Zebra round-trip to
 		 * set FIB_INSTALLED correctly.
 		 */
-		UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+		UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 	}
 }
 
@@ -1463,12 +1472,8 @@ static void peer_free(struct peer *peer)
 	}
 
 	/* Safety-net: clean up any surviving damp config pointers */
-	FOREACH_AFI_SAFI (afi, safi) {
-		if (peer->damp[afi][safi]) {
-			bgp_damp_info_clean(peer->bgp, peer->damp[afi][safi], afi, safi);
-			XFREE(MTYPE_BGP_DAMP_CONFIG, peer->damp[afi][safi]);
-		}
-	}
+	FOREACH_AFI_SAFI (afi, safi)
+		bgp_peer_damp_disable(peer, afi, safi);
 
 	XFREE(MTYPE_PEER_TX_SHUTDOWN_MSG, peer->tx_shutdown_message);
 
@@ -2475,8 +2480,7 @@ void bgp_recalculate_afi_safi_bestpaths(struct bgp *bgp, afi_t afi, safi_t safi)
 
 		/* Special handling for 2-level routing
 		 * tables. */
-		if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP
-		    || safi == SAFI_EVPN) {
+		if (bgp_safi_has_rd_table(safi)) {
 			for (ndest = bgp_table_top(table); ndest;
 			     ndest = bgp_route_next(ndest)) {
 				for (pi = bgp_dest_get_bgp_path_info(ndest);
@@ -3107,8 +3111,7 @@ static void peer_group2peer_config_copy_af(struct peer_group *group,
 				      filter[afi][safi].advmap.cname,
 				      MTYPE_BGP_FILTER_NAME);
 		PEER_ATTR_INHERIT(peer, group, filter[afi][safi].advmap.cmap);
-		PEER_ATTR_INHERIT(peer, group,
-				  filter[afi][safi].advmap.condition);
+		PEER_ATTR_INHERIT(peer, group, filter[afi][safi].advmap.is_exist_map);
 	}
 
 	if (peer->addpath_type[afi][safi] == BGP_ADDPATH_NONE) {
@@ -3435,7 +3438,7 @@ void peer_nsf_stop(struct peer *peer)
 	safi_t safi;
 	struct peer_af *paf;
 
-	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_MODE);
 
 	FOREACH_AFI_SAFI_NSF (afi, safi) {
@@ -4298,6 +4301,160 @@ static void bgp_vrf_string_name_delete(void *data)
 	XFREE(MTYPE_TMP, vname);
 }
 
+struct bgp_dest *bgp_default_originate_dest(const struct bgp *bgp, afi_t afi, safi_t safi)
+{
+	struct bgp_table *table = bgp->default_originate_table[afi][safi];
+
+	if (!table)
+		return NULL;
+
+	/* The private table has exactly one node.  bgp_node_get() in the
+	 * allocator holds a permanent reference so the top node is valid for
+	 * the lifetime of the bgp instance; borrow it without extra locking.
+	 */
+	return bgp_dest_from_rnode(table->route_table->top);
+}
+
+struct bgp_path_info *bgp_default_originate_pi(const struct bgp *bgp, afi_t afi, safi_t safi)
+{
+	struct bgp_dest *dest = bgp_default_originate_dest(bgp, afi, safi);
+
+	return dest ? bgp_dest_get_bgp_path_info(dest) : NULL;
+}
+
+/*
+ * Allocate the synthetic default-originate entry (dest + pi) for one AFI.
+ * The pi is NOT inserted into bgp->rib — it stays invisible to table walks,
+ * bestpath, Zebra, and SNMP.  It is used solely as an anchor
+ * for bgp_adj_out_set/unset_subgroup() calls in subgroup_default_originate().
+ */
+static void bgp_default_originate_alloc(struct bgp *bgp, afi_t afi)
+{
+	struct prefix p = { 0 };
+	struct attr attr = { 0 };
+	struct bgp_path_info *pi;
+	struct bgp_dest *dest;
+	struct bgp_table *table;
+	safi_t safi;
+
+	p.family = afi2family(afi);
+	p.prefixlen = 0;
+
+	bgp_attr_default_set(&attr, bgp, BGP_ORIGIN_IGP);
+
+	if (afi == AFI_IP) {
+		SET_FLAG(attr.flag, ATTR_FLAG_BIT(BGP_ATTR_NEXT_HOP));
+		attr.mp_nexthop_len = BGP_ATTR_NHLEN_IPV4;
+	} else {
+		UNSET_FLAG(attr.flag, ATTR_FLAG_BIT(BGP_ATTR_NEXT_HOP));
+		attr.mp_nexthop_len = BGP_ATTR_NHLEN_IPV6_GLOBAL;
+	}
+
+	FOREACH_SAFI (safi) {
+		if (safi != SAFI_UNICAST && safi != SAFI_MULTICAST && safi != SAFI_LABELED_UNICAST)
+			continue;
+
+		/* BGP_FLAG_INSTANCE_HIDDEN can be set directly (e.g. when
+		 * auto-creating bgp_default for a VPN-policy command) without
+		 * going through bgp_delete(), so the table may still be live
+		 * from a previous bgp_create() call.  Skip rather than leak it.
+		 */
+		if (bgp->default_originate_table[afi][safi])
+			continue;
+
+		/* Use a private table completely separate from bgp->rib[].
+		 * This ensures the synthetic adj-out entries are on a distinct
+		 * bgp_dest node and can never be confused with real table-route
+		 * adj-out entries or cause TX ID collisions.
+		 */
+		table = bgp_table_init(bgp, afi, safi);
+		dest = bgp_node_get(table, &p);
+		bgp->default_originate_table[afi][safi] = table;
+
+		pi = info_make(ZEBRA_ROUTE_BGP, BGP_ROUTE_SYNTHESIZED_DEFAULT, 0, bgp->peer_self,
+			       bgp_attr_intern(&attr), dest);
+		SET_FLAG(pi->flags, BGP_PATH_VALID | BGP_PATH_SELECTED);
+
+		if (safi == SAFI_LABELED_UNICAST) {
+			/*
+			 * For labeled-unicast, bgp_adv_label() reads
+			 * dest->local_label (or pi->extra->labels for
+			 * PEER_FLAG_NEXTHOP_UNCHANGED peers).  Initialize
+			 * both with the AFI-appropriate explicit-null label
+			 * so the NLRI label stack is well-formed.
+			 */
+			mpls_label_t label = (afi == AFI_IP) ? MPLS_LABEL_IPV4_EXPLICIT_NULL
+							     : MPLS_LABEL_IPV6_EXPLICIT_NULL;
+			mpls_label_t lse = mpls_lse_encode(label, 0, 0, 1);
+			struct bgp_labels bgp_labels = {};
+
+			bgp_set_valid_label(&lse);
+			dest->local_label = lse;
+			bgp_labels.label[0] = lse;
+			bgp_labels.num_labels = 1;
+			bgp_path_info_extra_get(pi);
+			pi->extra->labels = bgp_labels_intern(&bgp_labels);
+		}
+
+		/* bgp_path_info_add() sets pi->lock=1 so that the adj-out
+		 * system can safely lock/unlock it without premature free.
+		 */
+		bgp_path_info_add(dest, pi);
+	}
+
+	aspath_unintern(&attr.aspath);
+}
+
+/*
+ * Free the synthetic default-originate pi for one AFI, then destroy the
+ * private table.
+ *
+ * Called from bgp_delete() after all configured peers have been deleted
+ * (which released their adj-out locks on the pi, bringing pi->lock back to 1)
+ * but before peer_delete(peer_self).  This ordering is required:
+ *
+ *   - bgp_path_info_reap() → bgp_path_info_free() → peer_unlock(peer_self)
+ *     runs while peer_self is still alive and not yet marked Deleted, so
+ *     the assert(peer->status == Deleted) in peer_free() is not triggered.
+ *     peer_self->lock remains > 0 (only the bgp_path_info_add() peer_lock
+ *     references are released here, not the initial lock), so peer_free()
+ *     does not fire.
+ *
+ *   - After this function returns, all bgp_path_info_add() peer_lock references are
+ *     released, so peer_delete(peer_self) can correctly drive peer_self->lock
+ *     to zero, call peer_free() → bgp_unlock(bgp) → bgp_free().
+ */
+static void bgp_default_originate_free(struct bgp *bgp, afi_t afi)
+{
+	safi_t safi;
+	struct bgp_table *table;
+	struct bgp_dest *dest;
+	struct bgp_path_info *pi;
+
+	FOREACH_SAFI (safi) {
+		table = bgp->default_originate_table[afi][safi];
+		if (!table)
+			continue;
+
+		/* Reap the pi via bgp_path_info_reap(), then release the
+		 * extra lock taken by bgp_table_top().  The remaining
+		 * bgp_node_get() reference is released by route_table_free()
+		 * inside bgp_table_finish(), which forcibly zeroes all node
+		 * locks before freeing — the same mechanism used by
+		 * bgp->rib[], bgp->aggregate[], and bgp->static_routes[].
+		 */
+		dest = bgp_table_top(table);
+		if (dest) {
+			pi = bgp_dest_get_bgp_path_info(dest);
+			if (pi)
+				bgp_path_info_reap(dest, pi);
+			bgp_dest_unlock_node(dest); /* balances bgp_table_top */
+		}
+
+		bgp_table_finish(&bgp->default_originate_table[afi][safi]);
+	}
+}
+
 /* BGP instance creation by `router bgp' commands. */
 static struct bgp *bgp_create(as_t *as, const char *name,
 			      enum bgp_instance_type inst_type,
@@ -4520,13 +4677,11 @@ peer_init:
 
 	update_bgp_group_init(bgp);
 
-	if (!bgp->vnihash)
-		bgp_evpn_init(bgp);
-
 	if (!hidden) {
 		/* assign a unique rd id for auto derivation of vrf's RD */
 		bf_assign_index(bm->rd_idspace, bgp->vrf_rd_id);
 
+		bgp_evpn_init(bgp);
 		bgp_evpn_vrf_es_init(bgp);
 		bgp_pbr_init(bgp);
 		bgp_srv6_init(bgp);
@@ -4552,11 +4707,13 @@ peer_init:
 	if (!hidden)
 		pthread_mutex_init(&bgp->peer_errs_mtx, NULL);
 	bgp_peer_conn_errlist_init(&bgp->peer_conn_errlist);
-	bgp_clearing_info_init(&bgp->clearing_list);
+	if (!hidden) {
+		/* A hidden instance may still own pending clearing batches. */
+		bgp_clearing_info_init(&bgp->clearing_list);
 
-	/* A hidden instance may still have deleted peers in this list */
-	if (!hidden)
+		/* A hidden instance may still have deleted peers in this list */
 		bgp_clear_node_peers_init(&bgp->clear_node_peers);
+	}
 
 	/*
 	 * The non-hidden path above records the first default instance as the
@@ -4571,6 +4728,13 @@ peer_init:
 	if (bgp->ls_info && bgp->ls_info->enable_distribution)
 		bgp_ls_originate_bgp_node(bgp);
 
+	/* Allocate the synthetic default-originate entry.  Must be done after
+	 * all BGP instance fields (rib tables, peer_self, tx_addpath) are
+	 * initialised.
+	 */
+	bgp_default_originate_alloc(bgp, AFI_IP);
+	bgp_default_originate_alloc(bgp, AFI_IP6);
+
 	return bgp;
 }
 
@@ -4584,6 +4748,23 @@ struct bgp *bgp_get_default(void)
 		if (bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT)
 			return bgp;
 	return NULL;
+}
+
+/*
+ * The instance EVPN falls back to when the VRF instance that owns it stops
+ * owning it: the default instance, unless it is a hidden instance. The
+ * hidden instance carries BGP_FLAG_DELETE_IN_PROGRESS and has no EVPN state, so
+ * handing EVPN to it would leave every L3VNI delete refused until the
+ * default is revived; bgp_create() makes the revived default the EVPN
+ * instance when nothing else owns it.
+ */
+struct bgp *bgp_get_evpn_fallback(void)
+{
+	struct bgp *bgp = bgp_get_default();
+
+	if (bgp && IS_BGP_INSTANCE_HIDDEN(bgp))
+		return NULL;
+	return bgp;
 }
 
 /* Lookup BGP entry. */
@@ -5022,6 +5203,8 @@ int bgp_delete(struct bgp *bgp)
 	/* make sure we withdraw any exported routes */
 	vpn_leak_prechange(BGP_VPN_POLICY_DIR_TOVPN, AFI_IP, bgp_default, bgp);
 	vpn_leak_prechange(BGP_VPN_POLICY_DIR_TOVPN, AFI_IP6, bgp_default, bgp);
+	bgp_evpn_reoriginate_vpn_routes(bgp, AFI_IP, true);
+	bgp_evpn_reoriginate_vpn_routes(bgp, AFI_IP6, true);
 
 	bgp_vpn_leak_unimport(bgp);
 
@@ -5210,6 +5393,19 @@ int bgp_delete(struct bgp *bgp)
 		}
 	}
 
+	/* Clean up the synthetic default-originate entries here, after all
+	 * configured peers have been deleted (which freed their subgroups and
+	 * released adj-out locks on the synthetic pi, bringing pi->lock back
+	 * to 1), but before peer_delete(peer_self).  This ordering ensures:
+	 *   - bgp_path_info_free() → peer_unlock(peer_self) runs while
+	 *     peer_self is still alive (not yet Deleted), and
+	 *   - the peer_lock references held by bgp_path_info_add() are released before
+	 *     peer_delete(peer_self) decrements the initial lock, allowing
+	 *     peer_free() → bgp_unlock(bgp) → bgp_free() to complete normally.
+	 */
+	bgp_default_originate_free(bgp, AFI_IP);
+	bgp_default_originate_free(bgp, AFI_IP6);
+
 	if (bgp->peer_self && (!IS_BGP_INSTANCE_HIDDEN(bgp) || bm->terminating)) {
 		peer_delete(bgp->peer_self);
 		bgp->peer_self = NULL;
@@ -5256,6 +5452,43 @@ int bgp_delete(struct bgp *bgp)
 		}
 	}
 
+	if (bm->bgp_evpn == bgp && IS_BGP_INSTANCE_HIDDEN(bgp) && !bm->terminating) {
+		/*
+		 * The instance is kept as a hidden instance and
+		 * bgp_zebra_instance_deregister() is skipped for it: tell
+		 * zebra to stop advertising SVI MAC-IPs and VNIs for it
+		 * (zebra drops the SVI MAC-IP message once EVPN is disabled,
+		 * so it goes first) and delete and withdraw the local routes
+		 * of every VNI as "no advertise-all-vni" does.
+		 * bgp_cleanup_routes() leaves the global EVPN RIB of a hidden
+		 * instance alone and the per-VNI tables are drained below, so
+		 * this is the last point where the local type-2 and type-3
+		 * routes can still be found; left behind, the revived
+		 * instance would advertise them.
+		 */
+		if (bgp->evpn_info->advertise_svi_macip)
+			bgp_zebra_advertise_svi_macip(bgp, 0, 0);
+		if (bgp->advertise_all_vni) {
+			bgp->advertise_all_vni = 0;
+			bgp_zebra_advertise_all_vni(bgp, 0);
+		}
+		bgp_evpn_cleanup_on_disable(bgp);
+		/*
+		 * Zebra answers the disable with the deletes of all L3VNIs,
+		 * but they arrive once this instance is hidden and
+		 * bm->bgp_evpn is NULL, and processing them needs the EVPN
+		 * instance: a tenant VRF would keep its imported routes and
+		 * its tunnel IP reference, this instance its L3VNI and
+		 * router MAC. Delete them now, while this instance still is
+		 * the EVPN instance, as "no advertise-all-vni" does. "no
+		 * router bgp" lets no L3VNI reach this point (it refuses
+		 * when this instance or a configured VRF has one and deletes
+		 * the auto-created VRF instances with theirs first); this
+		 * keeps the revival clean for any caller of bgp_delete().
+		 */
+		bgp_evpn_local_l3vni_del_all(bgp);
+	}
+
 	if (bm->bgp_evpn == bgp) {
 		/*
 		 * Reap all paths from per-VNI route tables BEFORE the global
@@ -5270,9 +5503,6 @@ int bgp_delete(struct bgp *bgp)
 		 * tripping the "node->lock > 0" assert.
 		 */
 		bgp_evpn_cleanup_per_vni_routes(bgp);
-
-		if (IS_BGP_INSTANCE_HIDDEN(bgp) && !bm->terminating)
-			bgp_evpn_cleanup_on_disable(bgp);
 	}
 
 	/* drop pending BGP-LU label requests before bgp_free() frees the dests */
@@ -5302,6 +5532,26 @@ int bgp_delete(struct bgp *bgp)
 		/* Shutdown releases ESs from bgp_evpn_mh_finish() instead */
 		if (!bm->terminating)
 			bgp_evpn_es_instance_del_cleanup(bgp);
+
+		if (IS_BGP_INSTANCE_HIDDEN(bgp) && !bm->terminating) {
+			/*
+			 * The instance is kept as a hidden instance so that
+			 * "router bgp <AS>" can revive it. Free its EVPN next
+			 * hops and forget the configured RD as well
+			 * (bgp_evpn_cleanup() freed vrf_prd_pretty), and
+			 * initialise the EVPN state again right away, not at
+			 * revival: a hidden instance is still walked, for
+			 * instance on a router-id change while a VRF instance
+			 * owns EVPN, and must not be found with freed EVPN
+			 * containers. The EVPN configuration these held is
+			 * gone, and zebra replays the VNIs and ESs once
+			 * advertise-all-vni is configured again.
+			 */
+			bgp_evpn_nh_finish(bgp);
+			UNSET_FLAG(bgp->vrf_flags, BGP_VRF_RD_CFGD);
+			bgp_evpn_derive_auto_rd_for_vrf(bgp);
+			bgp_evpn_init(bgp);
+		}
 	}
 
 	for (afi = 0; afi < AFI_MAX; ++afi) {
@@ -5324,10 +5574,9 @@ int bgp_delete(struct bgp *bgp)
 		}
 	}
 
-	if (IS_BGP_INSTANCE_HIDDEN(bgp) && !bm->terminating && bgp->advertise_all_vni) {
-		bgp->advertise_all_vni = 0;
-		bgp_zebra_advertise_all_vni(bgp, 0);
-	}
+	if (IS_BGP_INSTANCE_HIDDEN(bgp) && !bm->terminating &&
+	    bgp->present_zebra_gr_state == ZEBRA_GR_ENABLE)
+		bgp_zebra_send_capabilities(bgp, true);
 
 	/* Deregister from Zebra, if needed */
 	if (IS_BGP_INST_KNOWN_TO_ZEBRA(bgp) && !IS_BGP_INSTANCE_HIDDEN(bgp)) {
@@ -5358,7 +5607,7 @@ int bgp_delete(struct bgp *bgp)
 		if (bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT)
 			bgp_set_evpn(NULL);
 		else
-			bgp_set_evpn(bgp_get_default());
+			bgp_set_evpn(bgp_get_evpn_fallback());
 	}
 
 	if (!IS_BGP_INSTANCE_HIDDEN(bgp) || bm->terminating) {
@@ -5410,10 +5659,17 @@ void bgp_free(struct bgp *bgp)
 
 	hash_clean_and_free(&bgp->connectionhash, NULL);
 
+	/* bgp_delete() normally frees these before bgp_free() is reached.
+	 * Call bgp_default_originate_free() here as a safety net so the pi
+	 * is properly reaped (not just the table) if bgp_free() is ever
+	 * called directly.
+	 */
+	bgp_default_originate_free(bgp, AFI_IP);
+	bgp_default_originate_free(bgp, AFI_IP6);
+
 	FOREACH_AFI_SAFI (afi, safi) {
 		/* Special handling for 2-level routing tables. */
-		if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP
-		    || safi == SAFI_EVPN) {
+		if (bgp_safi_has_rd_table(safi)) {
 			for (dest = bgp_table_top(bgp->rib[afi][safi]); dest;
 			     dest = bgp_route_next(dest)) {
 				table = bgp_dest_get_bgp_table_info(dest);
@@ -9323,16 +9579,14 @@ int peer_maximum_prefix_set(struct peer *peer, afi_t afi, safi_t safi,
 	/* Set flags and configuration on peer. */
 	peer_af_flag_set(peer, afi, safi, PEER_FLAG_MAX_PREFIX);
 
-	if (force)
-		peer_af_flag_set(peer, afi, safi, PEER_FLAG_MAX_PREFIX_FORCE);
-	else
-		peer_af_flag_unset(peer, afi, safi, PEER_FLAG_MAX_PREFIX_FORCE);
-
-	if (warning)
-		peer_af_flag_set(peer, afi, safi, PEER_FLAG_MAX_PREFIX_WARNING);
-	else
-		peer_af_flag_unset(peer, afi, safi,
-				   PEER_FLAG_MAX_PREFIX_WARNING);
+	/*
+	 * maximum-prefix is configured atomically; update its sub-option flags
+	 * directly instead of via peer_af_flag_set()/peer_af_flag_unset(),
+	 * which would re-inherit them from the peer-group on unset or overwrite
+	 * overriding peer-group members on group updates.
+	 */
+	COND_FLAG(peer->af_flags[afi][safi], PEER_FLAG_MAX_PREFIX_FORCE, force);
+	COND_FLAG(peer->af_flags[afi][safi], PEER_FLAG_MAX_PREFIX_WARNING, warning);
 
 	peer->pmax[afi][safi] = max;
 	peer->pmax_threshold[afi][safi] = threshold;
@@ -9340,6 +9594,9 @@ int peer_maximum_prefix_set(struct peer *peer, afi_t afi, safi_t safi,
 
 	/* Check if handling a regular peer. */
 	if (!CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
+		SET_FLAG(peer->af_flags_override[afi][safi],
+			 PEER_FLAG_MAX_PREFIX_FORCE | PEER_FLAG_MAX_PREFIX_WARNING);
+
 		/* Re-check if peer violates maximum-prefix. */
 		if ((peer_established(peer->connection)) &&
 		    (peer->afc[afi][safi]))
@@ -9366,19 +9623,8 @@ int peer_maximum_prefix_set(struct peer *peer, afi_t afi, safi_t safi,
 		member->pmax_threshold[afi][safi] = threshold;
 		member->pmax_restart[afi][safi] = restart;
 
-		if (force)
-			SET_FLAG(member->af_flags[afi][safi],
-				 PEER_FLAG_MAX_PREFIX_FORCE);
-		else
-			UNSET_FLAG(member->af_flags[afi][safi],
-				   PEER_FLAG_MAX_PREFIX_FORCE);
-
-		if (warning)
-			SET_FLAG(member->af_flags[afi][safi],
-				 PEER_FLAG_MAX_PREFIX_WARNING);
-		else
-			UNSET_FLAG(member->af_flags[afi][safi],
-				   PEER_FLAG_MAX_PREFIX_WARNING);
+		COND_FLAG(member->af_flags[afi][safi], PEER_FLAG_MAX_PREFIX_FORCE, force);
+		COND_FLAG(member->af_flags[afi][safi], PEER_FLAG_MAX_PREFIX_WARNING, warning);
 
 		/* Re-check if peer violates maximum-prefix. */
 		if ((peer_established(member->connection)) &&
@@ -9412,8 +9658,10 @@ int peer_maximum_prefix_unset(struct peer *peer, afi_t afi, safi_t safi)
 
 	/* Remove flags and configuration from peer. */
 	peer_af_flag_unset(peer, afi, safi, PEER_FLAG_MAX_PREFIX);
-	peer_af_flag_unset(peer, afi, safi, PEER_FLAG_MAX_PREFIX_FORCE);
-	peer_af_flag_unset(peer, afi, safi, PEER_FLAG_MAX_PREFIX_WARNING);
+	UNSET_FLAG(peer->af_flags[afi][safi],
+		   PEER_FLAG_MAX_PREFIX_FORCE | PEER_FLAG_MAX_PREFIX_WARNING);
+	UNSET_FLAG(peer->af_flags_override[afi][safi],
+		   PEER_FLAG_MAX_PREFIX_FORCE | PEER_FLAG_MAX_PREFIX_WARNING);
 	peer->pmax[afi][safi] = 0;
 	peer->pmax_threshold[afi][safi] = 0;
 	peer->pmax_restart[afi][safi] = 0;
@@ -10058,6 +10306,13 @@ void bgp_master_init(struct event_loop *master, const int buffer_size,
 	bgp_nhg_init();
 	bgp_evpn_mh_init();
 	QOBJ_REG(bm, bgp_master);
+
+	/* Initialize the attr and labels subsystems here so that bgp_create()
+	 * can allocate synthetic default-originate entries.  Both functions
+	 * are idempotent, so the later calls from bgp_init() are no-ops.
+	 */
+	bgp_attr_init();
+	bgp_labels_init();
 }
 
 /*

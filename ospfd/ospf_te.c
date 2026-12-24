@@ -1006,9 +1006,11 @@ static void ospf_mpls_te_ism_change(struct ospf_interface *oi, int old_state)
 				"MPLS-TE (%s): Interface %s goes down: flush LSA",
 				__func__, IF_NAME(oi));
 			ospf_mpls_te_lsa_schedule(lp, FLUSH_THIS_LSA);
-			return;
 		}
-		break;
+		/* The Area can be deleted before the interface comes back */
+		if (!IS_INTER_AS(lp->type))
+			lp->area = NULL;
+		return;
 	default:
 		break;
 	}
@@ -1048,6 +1050,29 @@ static void ospf_mpls_te_nsm_change(struct ospf_neighbor *nbr, int old_state)
 			EC_OSPF_TE_UNEXPECTED,
 			"MPLS-TE (%s): Cannot refer to OSPF from OI(%s)?",
 			__func__, IF_NAME(oi));
+		return;
+	}
+
+	/*
+	 * On Neighbor Down or Deleted, a LAN with an adjacency left keeps its
+	 * TE Link, refreshed with the current DR as Link ID. Otherwise, the TE
+	 * Link is flushed but stays active, to be re-originated once Full.
+	 */
+	if (!IS_INTER_AS(lp->type) && (nbr->state == NSM_Down || nbr->state == NSM_Deleted)) {
+		if (oi->full_nbrs > 0 && oi->state != ISM_PointToPoint) {
+			set_linkparams_link_id(lp, DR(oi));
+			if (OspfMplsTE.enabled && CHECK_FLAG(lp->flags, LPFLG_LSA_ENGAGED))
+				ospf_mpls_te_lsa_schedule(lp, REFRESH_THIS_LSA);
+			return;
+		}
+		if (OspfMplsTE.enabled && CHECK_FLAG(lp->flags, LPFLG_LSA_ENGAGED)) {
+			ote_debug("MPLS-TE (%s): Interface %s goes down: flush LSA", __func__,
+				  IF_NAME(oi));
+			ospf_mpls_te_lsa_schedule(lp, FLUSH_THIS_LSA);
+			SET_FLAG(lp->flags, LPFLG_LSA_ACTIVE);
+		}
+		if (oi->full_nbrs == 0)
+			TLV_TYPE(lp->link_id) = 0;
 		return;
 	}
 
@@ -1712,7 +1737,7 @@ static struct ls_vertex *get_vertex(struct ls_ted *ted, struct ospf_lsa *lsa)
 static struct ls_edge *get_edge(struct ls_ted *ted, struct ls_node_id adv,
 				struct in_addr link_id)
 {
-	struct ls_edge_key key;
+	struct ls_edge_key key = {};
 	struct ls_edge *edge;
 	struct ls_attributes *attr;
 
@@ -3228,7 +3253,7 @@ static int ospf_te_delete_ext_link(struct ls_ted *ted, struct ospf_lsa *lsa)
 	struct ls_edge *edge;
 	struct ls_attributes *atr;
 	const struct ext_tlv_link *ext;
-	struct ls_edge_key key;
+	struct ls_edge_key key = {};
 	const struct tlv_header *tlvh;
 
 	if (!lsa->area)
@@ -4909,7 +4934,7 @@ DEFUN (show_ip_ospf_mpls_te_db,
 	struct ls_edge *edge = NULL;
 	struct ls_subnet *subnet = NULL;
 	uint64_t key;
-	struct ls_edge_key ekey;
+	struct ls_edge_key ekey = {};
 	enum {
 		SHOW_TED,
 		SHOW_VERTEX,
