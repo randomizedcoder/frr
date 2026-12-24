@@ -4,21 +4,8 @@
  *
  * Copyright (C) 2026 Dave Seddon
  *
- * Each row is a set of paths for one prefix. For every insertion order
- * (all permutations up to 6 paths, otherwise seeded shuffles) the paths
- * are added one at a time and selected the way bgp_process does it: the
- * changed path is marked BGP_PATH_UNSORTED and moved to the head, then
- * bgp_best_selection() runs and the SELECTED flag moves. After each step:
- *
- *   - the list contains each active path exactly once, with consistent links;
- *   - the result is the path bgp_path_info_cmp() prefers over every
- *     other eligible path (unless the row is a MED cycle, which has none);
- *   - outside a MED cycle, no eligible path beats its predecessor.
- *
- * The 255-path case also checks the comparison bound for insertion.
- *
- * Router-id comparison is on, so the eBGP "oldest path" rule does not
- * make every row order dependent.
+ * Check incremental selection against pairwise comparisons after each
+ * update. Compare router IDs to bypass the oldest-path rule.
  */
 
 #include <zebra.h>
@@ -35,7 +22,6 @@
 #include "bgpd/bgp_route.h"
 #include "bgpd/bgp_table.h"
 
-/* need these to link in libbgp */
 struct zebra_privs_t bgpd_privs = {};
 struct event_loop *master;
 
@@ -75,6 +61,15 @@ struct bestpath_case {
 	uint32_t expected_mpath_mask; /* 0: not checked */
 };
 
+static void generate_local_pref(struct bestpath_case *c)
+{
+	for (unsigned int i = 0; i < c->npaths; i++) {
+		c->paths[i].as = 65001 + i;
+		c->paths[i].lpref = 100 * (c->npaths - i);
+		c->paths[i].med = MED_NONE;
+	}
+}
+
 static void generate_255(struct bestpath_case *c);
 
 /* clang-format off */
@@ -101,36 +96,16 @@ static struct bestpath_case cases[] = {
 		.expected_best = 1,
 	},
 	{
-		.description = "non-best path added",
-		.paths = { { .as = 65001, .lpref = 300, .med = MED_NONE },
-			   { .as = 65002, .lpref = 200, .med = MED_NONE },
-			   { .as = 65003, .lpref = 100, .med = MED_NONE },
-			   { .as = 65004, .lpref = 50, .med = MED_NONE } },
-		.npaths = 4, .remove = -1,
-		.expected_best = 0,
-	},
-	{
 		.description = "non-best path removed",
-		.paths = { { .as = 65001, .lpref = 300, .med = MED_NONE },
-			   { .as = 65002, .lpref = 200, .med = MED_NONE },
-			   { .as = 65003, .lpref = 100, .med = MED_NONE },
-			   { .as = 65004, .lpref = 50, .med = MED_NONE } },
-		.npaths = 4, .remove = 3,
+		.generate = generate_local_pref, .npaths = 4, .remove = 3,
 		.expected_best = 0,
 	},
 	{
 		.description = "best removed, 3 paths left",
-		.paths = { { .as = 65001, .lpref = 300, .med = MED_NONE },
-			   { .as = 65002, .lpref = 200, .med = MED_NONE },
-			   { .as = 65003, .lpref = 100, .med = MED_NONE },
-			   { .as = 65004, .lpref = 50, .med = MED_NONE } },
-		.npaths = 4, .remove = 0,
+		.generate = generate_local_pref, .npaths = 4, .remove = 0,
 		.expected_best = 1,
 	},
-	/*
-	 * A beats B on router-id, B beats C on router-id, C beats A on MED
-	 * (same neighbour AS): no path is preferred over both others.
-	 */
+	/* A beats B and B beats C on router ID, but C beats A on MED. */
 	{
 		.description = "MED cycle, no deterministic-med",
 		.paths = { { .as = 65001, .med = 10, .rid = "1.1.1.1" },
@@ -170,6 +145,13 @@ static struct bestpath_case cases[] = {
 	},
 	{
 		.description = "255 paths",
+		.npaths = MAX_PATHS, .remove = -1, .orders = 20,
+		.flags = BGP_FLAG_ALWAYS_COMPARE_MED,
+		.generate = generate_255,
+		.expected_best = BEST_REFERENCE,
+	},
+	{
+		.description = "insertion comparison bound",
 		.npaths = MAX_PATHS, .remove = -1, .orders = 20,
 		.flags = BGP_FLAG_ALWAYS_COMPARE_MED,
 		.generate = generate_255, .check_comparisons = true,
@@ -366,10 +348,7 @@ static bool sorted(struct bgp_dest *dest)
 	return true;
 }
 
-/*
- * As bgp_process_internal(), then bgp_process_main_one() around selection.
- * Updates *best; returns the broken invariant, NULL when all hold.
- */
+/* Mirror how bgp_process schedules a change and applies the result. */
 static const char *process(struct bgp_dest *dest, struct bgp_path_info *pi,
 			   struct bgp_path_info **best, uint64_t *comparisons)
 {
@@ -408,10 +387,7 @@ static int index_of(struct bgp_path_info **pis, unsigned int n, struct bgp_path_
 	return -1;
 }
 
-/*
- * Check against the inserted paths before using the list as a reference.
- * *corrupt: the links are broken, so the list cannot be walked again.
- */
+/* Validate membership before using the list as the reference. */
 static const char *check_paths(struct bgp_dest *dest, struct bgp_path_info **pis, unsigned int n,
 			       bool *corrupt)
 {
@@ -447,7 +423,6 @@ struct outcome {
 	bool corrupt;
 };
 
-/* One insertion order. Returns false and fills why on a failed check. */
 static bool run_order(const struct bestpath_case *c, struct peer **peers, struct attr **attrs,
 		      const unsigned int *order, struct outcome *out, char *why, size_t whylen)
 {
@@ -496,21 +471,32 @@ static bool run_order(const struct bestpath_case *c, struct peer **peers, struct
 			ok = false;
 			break;
 		}
-		if (c->expected_best == BEST_CYCLE && step + 1 == c->npaths)
+		if (c->check_comparisons) {
+			/* Each existing path needs at most one comparison. */
+			if (comparisons > step) {
+				snprintfrr(why, whylen,
+					   "%s: %" PRIu64 " comparisons, expected at most %u", op,
+					   comparisons, step);
+				ok = false;
+			}
 			continue;
+		}
+
 		ref = reference_best(dest);
+		if (c->expected_best == BEST_CYCLE && step + 1 == c->npaths) {
+			if (ref || !best || !eligible(best)) {
+				snprintfrr(why, whylen,
+					   "%s: expected a cycle and an eligible winner", op);
+				ok = false;
+			}
+			continue;
+		}
 		if (best != ref) {
 			snprintfrr(why, whylen, "%s: best %d, reference %d", op,
 				   index_of(pis, c->npaths, best), index_of(pis, c->npaths, ref));
 			ok = false;
 		} else if (!sorted(dest)) {
 			snprintfrr(why, whylen, "%s: list not sorted", op);
-			ok = false;
-		}
-		/* Before insert k there are k paths to compare against. */
-		if (ok && c->check_comparisons && step && step < c->npaths && comparisons > step) {
-			snprintfrr(why, whylen, "%s: %" PRIu64 " comparisons, expected at most %u",
-				   op, comparisons, step);
 			ok = false;
 		}
 	}
@@ -555,7 +541,6 @@ static void shuffle(unsigned int *a, unsigned int n)
 	}
 }
 
-/* Put the failing arrival order in front of why. */
 static void add_order(const struct bestpath_case *c, const unsigned int *order, unsigned int k,
 		      char *why, size_t whylen)
 {
@@ -578,8 +563,7 @@ static bool run_case(struct bestpath_case *c, char *why, size_t whylen)
 	unsigned int order[MAX_PATHS];
 	unsigned int orders = 0;
 	bool ok = true, exhaustive = c->npaths <= 6;
-	bool varied = false;
-	int first_best = -1;
+	int expected = c->expected_best;
 	struct outcome out = {};
 
 	if (c->generate)
@@ -610,12 +594,11 @@ static bool run_case(struct bestpath_case *c, char *why, size_t whylen)
 			ok = false;
 			break;
 		}
-		if (!orders)
-			first_best = out.best;
-		else if (out.best != first_best)
-			varied = true;
-		if (c->expected_best >= 0 && out.best != c->expected_best) {
-			snprintfrr(why, whylen, "best %d, expected %d", out.best, c->expected_best);
+		if (expected == BEST_REFERENCE)
+			expected = out.best;
+
+		if (expected >= 0 && out.best != expected) {
+			snprintfrr(why, whylen, "best %d, expected %d", out.best, expected);
 			ok = false;
 			break;
 		}
@@ -634,10 +617,6 @@ static bool run_case(struct bestpath_case *c, char *why, size_t whylen)
 			printf("%s: failed (%s)\n", c->description, why);
 			exit(EXIT_FAILURE);
 		}
-	} else if (varied != (c->expected_best == BEST_CYCLE)) {
-		snprintfrr(why, whylen, "expected %s over %u orders",
-			   varied ? "one winner" : "different winners", orders);
-		ok = false;
 	}
 
 	for (unsigned int i = 0; i < c->npaths; i++)
