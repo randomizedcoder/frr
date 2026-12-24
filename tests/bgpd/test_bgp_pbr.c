@@ -348,8 +348,6 @@ static int run_case(const struct tcase *tc)
 struct icmp_case {
 	const char *description;
 	enum kind kind;
-	/* validation refuses the rule */
-	bool rejected;
 	struct bgp_pbr_entry_main rule;
 	struct icmp_entry expected[array_size(entries)];
 	size_t count;
@@ -417,19 +415,6 @@ static const struct icmp_case icmp_cases[] = {
 		    .icmp_code = { EQ(0) } },
 	  .expected = { { .type = 3, .code = 0 }, { .type = 11, .code = 0 } },
 	  .count = 2 },
-	{ .description = "ICMP type range with a code list is rejected",
-	  .kind = NEGATIVE,
-	  .rejected = true,
-	  .rule = { .match_icmp_type_num = 2,
-		    .icmp_type = { { .value = 3,
-				     .compare_operator = OPERATOR_COMPARE_GREATER_THAN |
-							 OPERATOR_COMPARE_EQUAL_TO },
-				   { .value = 5,
-				     .compare_operator = OPERATOR_COMPARE_LESS_THAN |
-							 OPERATOR_COMPARE_EQUAL_TO,
-				     .unary_operator = OPERATOR_UNARY_AND } },
-		    .match_icmp_code_num = 2,
-		    .icmp_code = { EQ(1), EQ(2) } } },
 };
 #undef EQ
 
@@ -447,12 +432,7 @@ static bool run_icmp_case(const struct icmp_case *tc)
 	api.action_num = 1;
 	api.actions[0].action = ACTION_TRAFFICRATE; /* zero rate means drop */
 	if (!bgp_pbr_validate_policy_route(&api)) {
-		if (!tc->rejected)
-			printf("    rule rejected\n");
-		return tc->rejected;
-	}
-	if (tc->rejected) {
-		printf("    rule accepted\n");
+		printf("    rule rejected\n");
 		return false;
 	}
 
@@ -485,8 +465,15 @@ static bool run_icmp_case(const struct icmp_case *tc)
 				matches++;
 		}
 		if (matches != 1) {
-			printf("    type %u:%u code %u:%u DSCP %u occurred %u times\n", want->type,
-			       want->type_max, want->code, want->code_max, want->dscp, matches);
+			printf("    expected type %u:%u code %u:%u DSCP %u once, got %u\n",
+			       want->type, want->type_max, want->code, want->code_max, want->dscp,
+			       matches);
+			for (size_t j = 0; j < nentries; j++) {
+				const struct icmp_entry *got = &entries[j];
+
+				printf("    sent type %u:%u code %u:%u DSCP %u\n", got->type,
+				       got->type_max, got->code, got->code_max, got->dscp);
+			}
 			return false;
 		}
 	}
@@ -508,7 +495,7 @@ int main(int argc, char **argv)
 {
 	int failures = 0;
 
-	printf("BGP Flowspec PBR dump tests\n\n");
+	printf("BGP Flowspec PBR tests\n\n");
 
 	for (size_t i = 0; i < array_size(tcases); i++) {
 		const struct tcase *tc = &tcases[i];

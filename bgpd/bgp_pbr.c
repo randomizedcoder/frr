@@ -1999,8 +1999,8 @@ static void bgp_pbr_icmp_action(struct bgp *bgp, struct bgp_path_info *path,
 				struct bgp_pbr_or_filter *bpof, bool add,
 				struct nexthop *nh, float *rate)
 {
-	struct bgp_pbr_range_port srcp, dstp;
-	struct bgp_pbr_range_port *type, *code;
+	struct bgp_pbr_range_port srcp = {}, dstp = {};
+	struct bgp_pbr_range_port *saved_src, *saved_dst;
 	struct bgp_pbr_val_mask *icmp_type, *icmp_code;
 	struct listnode *tnode, *cnode;
 
@@ -2009,22 +2009,14 @@ static void bgp_pbr_icmp_action(struct bgp *bgp, struct bgp_path_info *path,
 	if (bpf->protocol != IPPROTO_ICMP)
 		return;
 
-	memset(&srcp, 0, sizeof(srcp));
-	memset(&dstp, 0, sizeof(dstp));
-	/* a single type or code is already in the filter: keep it */
-	type = bpf->src_port;
-	code = bpf->dst_port;
-	if (!type)
-		bpf->src_port = &srcp;
-	if (!code)
-		bpf->dst_port = &dstp;
-	/* parse icmp type and lookup appropriate icmp code
-	 * if no icmp code found, create as many entryes as
-	 * there are listed icmp codes for that icmp type
-	 */
+	/* Preserve single values across DSCP expansions. */
+	saved_src = bpf->src_port;
+	saved_dst = bpf->dst_port;
+	bpf->src_port = saved_src ? saved_src : &srcp;
+	bpf->dst_port = saved_dst ? saved_dst : &dstp;
+
 	if (!bpof->icmp_type) {
-		srcp.min_port = 0;
-		srcp.max_port = 255;
+		srcp.max_port = UINT8_MAX;
 		for (ALL_LIST_ELEMENTS_RO(bpof->icmp_code, cnode, icmp_code)) {
 			dstp.min_port = icmp_code->val;
 			if (add)
@@ -2038,15 +2030,8 @@ static void bgp_pbr_icmp_action(struct bgp *bgp, struct bgp_path_info *path,
 	}
 	for (ALL_LIST_ELEMENTS_RO(bpof->icmp_type, tnode, icmp_type)) {
 		srcp.min_port = icmp_type->val;
-		srcp.max_port = 0;
-		dstp.max_port = 0;
-		/* only icmp type. create an entry only with icmp type */
 		if (!bpof->icmp_code) {
-			/* icmp type is not one of the above
-			 * forge an entry only based on the icmp type
-			 */
-			dstp.min_port = 0;
-			dstp.max_port = 255;
+			dstp.max_port = UINT8_MAX;
 			if (add)
 				bgp_pbr_policyroute_add_to_zebra_unit(
 					bgp, path, bpf, nh, rate);
@@ -2067,8 +2052,8 @@ static void bgp_pbr_icmp_action(struct bgp *bgp, struct bgp_path_info *path,
 	}
 
 done:
-	bpf->src_port = type;
-	bpf->dst_port = code;
+	bpf->src_port = saved_src;
+	bpf->dst_port = saved_dst;
 }
 
 static void bgp_pbr_policyroute_remove_from_zebra_recursive(
