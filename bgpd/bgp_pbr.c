@@ -1998,6 +1998,7 @@ static void bgp_pbr_icmp_action(struct bgp *bgp, struct bgp_path_info *path,
 				struct nexthop *nh, float *rate)
 {
 	struct bgp_pbr_range_port srcp, dstp;
+	struct bgp_pbr_range_port *type, *code;
 	struct bgp_pbr_val_mask *icmp_type, *icmp_code;
 	struct listnode *tnode, *cnode;
 
@@ -2008,8 +2009,13 @@ static void bgp_pbr_icmp_action(struct bgp *bgp, struct bgp_path_info *path,
 
 	memset(&srcp, 0, sizeof(srcp));
 	memset(&dstp, 0, sizeof(dstp));
-	bpf->src_port = &srcp;
-	bpf->dst_port = &dstp;
+	/* a single type or code is already in the filter: keep it */
+	type = bpf->src_port;
+	code = bpf->dst_port;
+	if (!type)
+		bpf->src_port = &srcp;
+	if (!code)
+		bpf->dst_port = &dstp;
 	/* parse icmp type and lookup appropriate icmp code
 	 * if no icmp code found, create as many entryes as
 	 * there are listed icmp codes for that icmp type
@@ -2059,8 +2065,8 @@ static void bgp_pbr_icmp_action(struct bgp *bgp, struct bgp_path_info *path,
 	}
 
 done:
-	bpf->src_port = NULL;
-	bpf->dst_port = NULL;
+	bpf->src_port = type;
+	bpf->dst_port = code;
 }
 
 static void bgp_pbr_policyroute_remove_from_zebra_recursive(
