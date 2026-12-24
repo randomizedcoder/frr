@@ -9,6 +9,10 @@ A row (from scenarios.nix) names a metric, a kind and a bound:
     info       RECORDED with the ratio, never a verdict (metrics no row names)
 
 Fewer runs than the row asks for on either side is INCOMPLETE, never PASS.
+
+With --noise GATE the runs are an A/A set (the same DUT under two labels)
+and the question is whether the bench is quiet enough to use: see
+noise_report().
 """
 
 import argparse
@@ -127,12 +131,57 @@ def report(directory, rows, base="frr-base"):
     return "\n".join(lines)
 
 
+def noise_verdict(values, gate, gated):
+    """One metric of an A/A set: is the spread of all runs within the gate?"""
+    if not gated:
+        return "RECORDED"
+    if len(values) < 2:
+        return "INCOMPLETE"
+    return "PASS" if spread(values) <= gate else "FAIL"
+
+
+def noise_report(directory, rows, gate):
+    """(table, ok) for an A/A set: every run of every label is one sample.
+
+    A metric a row names is gated: PASS when (max - min) / median over all
+    runs is <= gate (inclusive). The other metrics are RECORDED. ok is
+    False when a gated metric is FAIL or INCOMPLETE, or nothing is gated.
+    """
+    results = [r for label_runs in load_results(directory).values() for r in label_runs]
+    named = [row["metric"] for row in rows]
+    metrics = list(dict.fromkeys(named + [m for m in METRICS if m not in named]))
+    head = f"{'metric':<14} {'n':>2} {'median':>12} {'min':>12} {'max':>12} {'spread':>7}"
+    lines = [head + f"  gate {gate:.1%}"]
+    statuses = []
+    for metric in metrics:
+        vals = [r[metric] for r in results if r.get(metric) is not None]
+        if not vals and metric not in named:
+            continue
+        status = noise_verdict(vals, gate, metric in named)
+        if metric in named:
+            statuses.append(status)
+        if vals:
+            stats = f"{median(vals):>12.3f} {min(vals):>12.3f} {max(vals):>12.3f}"
+            lines.append(f"{metric:<14} {len(vals):>2} {stats} {spread(vals):>7.1%}  {status}")
+        else:
+            lines.append(f"{metric:<14} {0:>2} {'-':>12} {'-':>12} {'-':>12} {'-':>7}  {status}")
+    if not statuses:
+        lines.append("no gated metric: the scenario has no rows")
+    return "\n".join(lines), bool(statuses) and all(s == "PASS" for s in statuses)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("directory")
     ap.add_argument("--rows", required=True, help="JSON list of rows")
+    ap.add_argument("--noise", type=float, metavar="GATE", help="A/A set: gate on the spread")
     args = ap.parse_args(argv)
-    print(report(args.directory, json.loads(Path(args.rows).read_text())))
+    rows = json.loads(Path(args.rows).read_text())
+    if args.noise is not None:
+        table, ok = noise_report(args.directory, rows, args.noise)
+        print(table)
+        return 0 if ok else 1
+    print(report(args.directory, rows))
     return 0
 
 

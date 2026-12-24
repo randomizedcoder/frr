@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from compare import median, report, verdict
+from compare import median, noise_report, report, verdict
 
 GAIN = {"kind": "gain", "bound": 0.8, "reps": 5}
 NOREG = {"kind": "noregress", "bound": 1.05, "reps": 5}
@@ -105,3 +105,38 @@ def test_pos_report_labels_and_info_rows(tmp_path):
     sink = next(line for line in lines if line.startswith("t_sink") and "frr-base#2" in line)
     assert "RECORDED 1.000x" in sink
     assert not any(line.startswith("churn_t") for line in lines)  # no values, no line
+
+
+CPU_ROW = [{"metric": "cpu_s", "kind": "gain", "bound": 0.8, "reps": 5}]
+
+# (tag, description, rows, cpu_s of each run, gate, expected ok, expected cpu_s status)
+NOISE_CASES = [
+    ("pos", "quiet bench", CPU_ROW, [10.0, 10.2, 9.9, 10.1], 0.05, True, "PASS"),
+    ("neg", "noisy bench", CPU_ROW, [10.0, 12.4, 9.9, 10.1], 0.05, False, "FAIL"),
+    ("bound", "spread exactly at the gate", CPU_ROW, [100.0, 105.0, 100.0], 0.05, True, "PASS"),
+    ("bound", "spread just over the gate", CPU_ROW, [100.0, 105.1, 100.0], 0.05, False, "FAIL"),
+    ("corner", "one run is not a spread", CPU_ROW, [10.0], 0.05, False, "INCOMPLETE"),
+    ("corner", "no run has the metric", CPU_ROW, [], 0.05, False, "INCOMPLETE"),
+    ("corner", "scenario without rows gates nothing", [], [10.0, 10.0], 0.05, False, "RECORDED"),
+]
+
+
+@pytest.mark.parametrize(
+    "tag,description,rows,values,gate,ok,status",
+    NOISE_CASES,
+    ids=[f"{c[0]}: {c[1]}" for c in NOISE_CASES],
+)
+def test_noise_report(tmp_path, tag, description, rows, values, gate, ok, status):
+    """Runs of both A/A labels are pooled; t_sink is noisy but never gated."""
+    for i, cpu in enumerate(values):
+        label = "frr-base" if i % 2 == 0 else "frr-base#2"
+        run = {"dut": "frr-base", "label": label, "cpu_s": cpu, "t_sink": 1.0 + i}
+        write_run(tmp_path, f"r{i}", run)
+    if not values:
+        write_run(tmp_path, "r0", {"dut": "frr-base", "t_sink": 1.0})
+    table, got = noise_report(tmp_path, rows, gate)
+    assert got is ok, table
+    line = next(line for line in table.splitlines() if line.startswith("cpu_s"))
+    assert line.endswith(status), table
+    sink = next(line for line in table.splitlines() if line.startswith("t_sink"))
+    assert sink.endswith("RECORDED"), table

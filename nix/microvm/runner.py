@@ -203,7 +203,8 @@ def main():
             print(f"refusing to run: {reason}", flush=True)
             return 3
     host = (
-        f"host: load1={load1:.2f} nproc={nproc} cpus={args.cpus or 'any'} "
+        f"host: kernel={os.uname().release} load1={load1:.2f} nproc={nproc} "
+        f"cpus={args.cpus or 'any'} "
         f"forced={'true' if args.force and args.load_guard else 'false'}\n"
     )
     acceleration = args.accel

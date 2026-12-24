@@ -242,6 +242,7 @@ let
         cp ${../compare.py} $out/lib/compare.py
         makeWrapper ${pkgs.python3}/bin/python3 $out/bin/bench-bgp \
           --add-flags "$out/lib/driver.py --scenarios ${rowsJson}"
+        makeWrapper $out/bin/bench-bgp $out/bin/bench-noise --add-flags "--noise 0.05"
       '';
 
   smokeLab = labs.smoke-10k.frr-base;
@@ -262,6 +263,11 @@ in
       bench-bgp = {
         type = "app";
         program = "${driver}/bin/bench-bgp";
+      };
+      # A/A run of frr-base with the 5% noise gate of the plan doc (§4.4).
+      bench-noise = {
+        type = "app";
+        program = "${driver}/bin/bench-noise";
       };
     };
 
