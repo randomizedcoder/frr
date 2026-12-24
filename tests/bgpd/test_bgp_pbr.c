@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * BGP Flowspec PBR: policy-route debug output and ICMP enumeration.
+ * BGP Flowspec PBR debug output, ICMP expansion and withdrawal.
  *
- * bgp_pbr_dump_entry() runs with "debug bgp zebra" for every Flowspec
- * policy route installed or removed. It builds the match description in a
- * fixed buffer from peer-supplied values (ports, packet length, TCP flags,
- * DSCP, flow label); the description must never overrun that buffer and
- * must show every field.
- *
- * bgp_pbr.c is included so the static function can be called directly, and
- * zlog_debug() is redirected to capture the message. Each dump case runs in a
- * child process so that a crash fails only that case.
+ * Include bgp_pbr.c to capture debug output and stub Zebra sends.
+ * Run each dump case in a child process to isolate crashes.
  */
 
 #include <zebra.h>
@@ -60,7 +53,7 @@ static size_t nentries;
 
 static void record_entry(struct bgp_pbr_match_entry *entry, bool install)
 {
-	if (!install)
+	if (!install || entry->proto != IPPROTO_ICMP)
 		return;
 
 	if (nentries < array_size(entries))
@@ -416,6 +409,57 @@ static const struct icmp_case icmp_cases[] = {
 	  .expected = { { .type = 3, .code = 0 }, { .type = 11, .code = 0 } },
 	  .count = 2 },
 };
+
+static bool prepare_drop_rule(struct bgp_pbr_entry_main *api)
+{
+	api->type = BGP_PBR_IPSET;
+	api->afi = AFI_IP;
+	api->match_bitmask = PREFIX_SRC_PRESENT;
+	str2prefix("192.0.2.0/24", &api->src_prefix);
+	api->action_num = 1;
+	api->actions[0].action = ACTION_TRAFFICRATE; /* zero rate means drop */
+	return bgp_pbr_validate_policy_route(api);
+}
+
+static bool run_protocol_case(void)
+{
+	static struct bgp bgp;
+	struct bgp_pbr_entry_main any = { .match_dscp_num = 1, .dscp = { EQ(10) } };
+	struct bgp_pbr_entry_main tcp = { .match_protocol_num = 1,
+					  .protocol = { EQ(IPPROTO_TCP) } };
+	struct bgp_pbr_entry_main udp = { .match_protocol_num = 1,
+					  .protocol = { EQ(IPPROTO_UDP) } };
+	struct bgp_path_info any_path = {}, tcp_path = {}, udp_path = {};
+	struct bgp_pbr_match *match;
+	struct list *remaining;
+	bool ok;
+
+	if (!prepare_drop_rule(&any) || !prepare_drop_rule(&tcp) || !prepare_drop_rule(&udp))
+		return false;
+
+	bgp_pbr_init(&bgp);
+	bgp_pbr_handle_entry(&bgp, &any_path, &any, true);
+	bgp_pbr_handle_entry(&bgp, &tcp_path, &tcp, true);
+	bgp_pbr_handle_entry(&bgp, &udp_path, &udp, true);
+	ok = hashcount(bgp.pbr_match_hash) == 3;
+
+	bgp_pbr_handle_entry(&bgp, &any_path, &any, false);
+	ok &= hashcount(bgp.pbr_match_hash) == 2;
+	bgp_pbr_handle_entry(&bgp, &tcp_path, &tcp, false);
+	remaining = hash_to_list(bgp.pbr_match_hash);
+	match = listnode_head(remaining);
+	if (listcount(remaining) != 1 || match->protocol != IPPROTO_UDP ||
+	    hashcount(match->entry_hash) != 1) {
+		printf("    expected only the UDP entry after TCP withdrawal\n");
+		ok = false;
+	}
+	list_delete(&remaining);
+
+	bgp_pbr_handle_entry(&bgp, &udp_path, &udp, false);
+	ok &= hashcount(bgp.pbr_match_hash) == 0;
+	bgp_pbr_cleanup(&bgp);
+	return ok;
+}
 #undef EQ
 
 static bool run_icmp_case(const struct icmp_case *tc)
@@ -425,13 +469,7 @@ static bool run_icmp_case(const struct icmp_case *tc)
 	struct bgp_pbr_entry_main api = tc->rule;
 	unsigned long leftover;
 
-	api.type = BGP_PBR_IPSET;
-	api.afi = AFI_IP;
-	api.match_bitmask = PREFIX_SRC_PRESENT;
-	str2prefix("192.0.2.0/24", &api.src_prefix);
-	api.action_num = 1;
-	api.actions[0].action = ACTION_TRAFFICRATE; /* zero rate means drop */
-	if (!bgp_pbr_validate_policy_route(&api)) {
+	if (!prepare_drop_rule(&api)) {
 		printf("    rule rejected\n");
 		return false;
 	}
@@ -444,7 +482,7 @@ static bool run_icmp_case(const struct icmp_case *tc)
 	bgp_pbr_cleanup(&bgp);
 
 	if (leftover) {
-		printf("    removal left %lu ipsets\n", leftover);
+		printf("    ipsets remaining after withdrawal: %lu\n", leftover);
 		return false;
 	}
 	if (nentries != tc->count) {
@@ -494,6 +532,7 @@ static int wait_child(pid_t pid, int *status)
 int main(int argc, char **argv)
 {
 	int failures = 0;
+	bool protocol_ok;
 
 	printf("BGP Flowspec PBR tests\n\n");
 
@@ -551,6 +590,13 @@ int main(int argc, char **argv)
 			failures++;
 	}
 
-	printf("\n%d of %zu cases failed\n", failures, array_size(tcases) + array_size(icmp_cases));
+	protocol_ok = run_protocol_case();
+	printf("[%-8s] TCP withdrawal leaves UDP for the same prefix ... %s\n", kind2str[POSITIVE],
+	       protocol_ok ? "OK" : "failed");
+	if (!protocol_ok)
+		failures++;
+
+	printf("\n%d of %zu cases failed\n", failures,
+	       array_size(tcases) + array_size(icmp_cases) + 1);
 	return failures ? 1 : 0;
 }
