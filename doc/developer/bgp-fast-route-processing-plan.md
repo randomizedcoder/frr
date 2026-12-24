@@ -484,7 +484,7 @@ differs from the above:
 
 | Area | Plan | As built, and why |
 |---|---|---|
-| Bench profile | `--enable-usdt` | No USDT. Upstream `bgp_fsm.c:3672` passes 5 arguments to `frrtrace(2, …)`, so a USDT build fails. The profile is `-O2 -g`, frame pointers, unstripped. |
+| Bench profile | `--enable-usdt` | No USDT. Upstream `bgp_fsm.c:3672` passes 5 arguments to `frrtrace(2, …)`, so a USDT build fails. The profile is `-O2 -g`, frame pointers, unstripped. `perf/fix-usdt` (`8a529ae8c9`) fixes the two mismatched calls; the bench profile has not been switched back yet. |
 | Load guard | Always on | Opt-in with `--load-guard`, so existing labs behave as before. |
 | 1.3 bound row | "Target on the last sample before the timeout" | Two rows: held exactly `stable_s` at the timeout converges; one sample short times out. A single sample can never be stable. |
 | Sampler | vtysh every 200 ms | The daemons' vty sockets every 500 ms. Starting vtysh per sample gave one sample per 3 s on a loaded host. |
@@ -518,15 +518,16 @@ benchmarks yet:
 
 **As built (2026-12-22):**
 
-* **Layer A:** `perf/test-bestpath` @ `41b7b353e0`, the 20 rows of §5.1.
-  Two rows record current behaviour instead of the expected one:
-  * `bgp deterministic-med` no longer changes the winner. `83ad94694b`
+* **Layer A:** `perf/test-bestpath` @ `795f9f7a56`, the rows of §5.1.
+  It found two bgpd bugs, both now fixed on fork branches:
+  * `bgp deterministic-med` no longer changed the winner. `83ad94694b`
     removed the `BGP_PATH_DMED_SELECTED` filter from the sorted insertion,
-    so the MED-cycle winner depends on order with or without dmed. This
-    needs a fix before Step 5b's dmed rows mean anything.
-  * `aspath_str2aspath()` leaves the cached hop count at 0, so the test
+    so the MED-cycle winner depended on order with or without dmed.
+    Fixed on `perf/fix-dmed` (`dd71ebcfdd`), which also adds the dmed
+    rows. Step 5b's dmed rows need that branch.
+  * `aspath_str2aspath()` left the cached hop count at 0, so the test
     builds paths with `aspath_add_seq()`. Fixed on `perf/fix-aspath-count`
-    (`0567df23e8`).
+    (`08a449b560`).
 * **Layer B:** `nix/bench/equiv/` on `nix-flake` @ `b5d52a3807`; run with
   `nix run .#bench-equiv`. All 19 rows pass base vs base, and every RIB
   and FIB table hashes the same.
@@ -535,6 +536,17 @@ benchmarks yet:
     on timing.
   * Not covered yet: GR restart in progress, and the fast-path counters
     (they need Step 5).
+
+Fork branches and draft PRs (2026-12-24):
+
+| Branch | Head | Fork PR |
+|---|---|---|
+| `perf/fix-aspath-count` | `08a449b560` | #25 |
+| `perf/test-bestpath` | `795f9f7a56` | #26 |
+| `perf/fix-dmed` | `41794cbca6` | #27 |
+| `perf/fix-usdt` | `8a529ae8c9` | none |
+| `perf/harness` | `5d70d0f33f` | none |
+| `perf/doc` | this branch | none |
 
 ### Step 3 — Profile and rank (no code, no tests)
 
