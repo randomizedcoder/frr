@@ -3412,8 +3412,11 @@ route_set_ecommunity(void *rule, const struct prefix *prefix, void *object)
 	old_ecom = bgp_attr_get_ecommunity(path->attr);
 
 	if (old_ecom) {
-		new_ecom =
-			ecommunity_merge(ecommunity_dup(old_ecom), rcs->ecom);
+		struct ecommunity *merge;
+
+		merge = ecommunity_merge(ecommunity_dup(old_ecom), rcs->ecom);
+		new_ecom = ecommunity_uniq_sort(merge);
+		ecommunity_free(&merge);
 
 		/* old_ecom->refcnt = 1 => owned elsewhere, e.g.
 		 * bgp_update_receive()
@@ -4883,8 +4886,6 @@ static void bgp_route_map_process_peer(const char *rmap_name,
 	    (strcmp(rmap_name, peer->allowas_in_rmap[afi][safi].name) == 0))
 		peer->allowas_in_rmap[afi][safi].rmap = map;
 
-	/* Notify BGP conditional advertisement scanner percess */
-	peer->advmap_config_change[afi][safi] = true;
 }
 
 static void bgp_route_map_update_peer_group(const char *rmap_name,
@@ -4960,6 +4961,61 @@ static void bgp_route_map_update_peer_group(const char *rmap_name,
 	}
 }
 
+static void bgp_route_map_update_static(struct bgp *bgp, const char *rmap_name,
+					struct route_map *map, struct bgp_dest *dest, afi_t afi,
+					safi_t safi, bool route_update)
+{
+	struct bgp_static *bgp_static = bgp_dest_get_bgp_static_info(dest);
+	const struct prefix *p;
+
+	if (!bgp_static || !bgp_static->rmap.name || !strmatch(rmap_name, bgp_static->rmap.name))
+		return;
+
+	if (!bgp_static->rmap.map)
+		route_map_counter_increment(map);
+
+	bgp_static->rmap.map = map;
+
+	if (!route_update || bgp_static->backdoor)
+		return;
+
+	p = bgp_dest_get_prefix(dest);
+	if (bgp_debug_zebra(p)) {
+		if (bgp_safi_has_rd_table(safi))
+			zlog_debug("Processing route_map %s(%s:%s) update on static route %pRDP:%pFX",
+				   rmap_name, afi2str(afi), safi2str(safi), &bgp_static->prd, p);
+		else
+			zlog_debug("Processing route_map %s(%s:%s) update on static route %pFX",
+				   rmap_name, afi2str(afi), safi2str(safi), p);
+	}
+	bgp_static_update(bgp, p, bgp_static, afi, safi);
+}
+
+static void bgp_route_map_update_statics(struct bgp *bgp, const char *rmap_name,
+					 struct route_map *map, afi_t afi, safi_t safi,
+					 bool route_update)
+{
+	struct bgp_dest *dest, *rm;
+	struct bgp_table *table;
+
+	for (dest = bgp_table_top(bgp->static_routes[afi][safi]); dest;
+	     dest = bgp_route_next(dest)) {
+		if (!bgp_safi_has_rd_table(safi)) {
+			bgp_route_map_update_static(bgp, rmap_name, map, dest, afi, safi,
+						    route_update);
+			continue;
+		}
+
+		table = bgp_dest_get_bgp_table_info(dest);
+		if (!table)
+			continue;
+
+		for (rm = bgp_table_top(table); rm; rm = bgp_route_next(rm))
+			bgp_route_map_update_static(bgp, rmap_name, map, rm, afi, safi,
+						    route_update);
+	}
+}
+
 /*
  * Note that if an extreme number (tens of thousands) of route-maps are in use
  * and if bgp has an extreme number of peers, network statements, etc then this
@@ -4976,7 +5032,6 @@ static void bgp_route_map_process_update(struct bgp *bgp, const char *rmap_name,
 	safi_t safi;
 	struct peer *peer;
 	struct bgp_dest *bn;
-	struct bgp_static *bgp_static;
 	struct bgp_aggregate *aggregate;
 	struct listnode *node, *nnode;
 	struct route_map *map;
@@ -5006,6 +5061,8 @@ static void bgp_route_map_process_update(struct bgp *bgp, const char *rmap_name,
 	bgp_route_map_update_peer_group(rmap_name, map, bgp);
 
 	FOREACH_AFI_SAFI (afi, safi) {
+		bgp_route_map_update_statics(bgp, rmap_name, map, afi, safi, route_update);
+
 		/* For table route-map updates. */
 		if (!bgp_fibupd_safi(safi))
 			continue;
@@ -5031,39 +5088,6 @@ static void bgp_route_map_process_update(struct bgp *bgp, const char *rmap_name,
 					safi2str(safi));
 			if (route_update)
 				bgp_zebra_announce_table(bgp, afi, safi);
-		}
-
-		/* For network route-map updates. */
-		for (bn = bgp_table_top(bgp->static_routes[afi][safi]); bn;
-		     bn = bgp_route_next(bn)) {
-			bgp_static = bgp_dest_get_bgp_static_info(bn);
-			if (!bgp_static)
-				continue;
-
-			if (!bgp_static->rmap.name
-			    || (strcmp(rmap_name, bgp_static->rmap.name) != 0))
-				continue;
-
-			if (!bgp_static->rmap.map)
-				route_map_counter_increment(map);
-
-			bgp_static->rmap.map = map;
-
-			if (route_update && !bgp_static->backdoor) {
-				const struct prefix *bn_p =
-					bgp_dest_get_prefix(bn);
-
-				if (bgp_debug_zebra(bn_p))
-					zlog_debug(
-						"Processing route_map %s(%s:%s) update on static route %s",
-						rmap_name, afi2str(afi),
-						safi2str(safi),
-						inet_ntop(bn_p->family,
-							  &bn_p->u.prefix, buf,
-							  sizeof(buf)));
-				bgp_static_update(bgp, bn_p, bgp_static, afi,
-						  safi);
-			}
 		}
 
 		/* For aggregate-address route-map updates. */
@@ -5172,6 +5196,8 @@ static void bgp_route_map_process_update(struct bgp *bgp, const char *rmap_name,
 				     advertise_type5_routes_multipath(bgp, afi, safi))) {
 			bgp_evpn_withdraw_type5_routes(bgp, afi, safi);
 			bgp_evpn_advertise_type5_routes(bgp, afi, safi);
+			if (safi == SAFI_MPLS_VPN)
+				bgp_evpn_reoriginate_vpn_routes_refresh(afi);
 		}
 	}
 }

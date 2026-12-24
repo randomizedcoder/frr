@@ -949,6 +949,15 @@ struct bgp {
 	struct hash *pbr_rule_hash;
 	struct hash *pbr_action_hash;
 
+	/*
+	 * Private bgp_table per AFI/SAFI for the synthetic default-originate
+	 * net/path/attr triple.  Separate from bgp->rib[]: never walked by
+	 * bestpath, Zebra, SNMP, or any main-RIB scan.  Contains exactly one
+	 * node (0.0.0.0/0 or ::/0) with one bgp_path_info. Access via
+	 * bgp_default_originate_dest() / bgp_default_originate_pi().
+	 */
+	struct bgp_table *default_originate_table[AFI_MAX][SAFI_MAX];
+
 	/* timer to re-evaluate neighbor default-originate route-maps */
 	struct event *t_rmap_def_originate_eval;
 	uint16_t rmap_def_originate_eval_timer;
@@ -1122,6 +1131,11 @@ struct bgp {
 
 	/* route map for advertise ipv4/ipv6 unicast (type-5 routes) */
 	struct bgp_rmap adv_cmd_rmap[AFI_MAX][SAFI_MAX];
+
+	/* EVPN type-5 re-origination flags of the paths imported from VPN */
+	uint8_t evpn_reoriginate_flags[AFI_MAX];
+#define BGP_EVPN_REORIGINATE_VPN	(1 << 0)
+#define BGP_EVPN_NO_REORIGINATE_UNICAST (1 << 1)
 
 	struct vpn_policy vpn_policy[AFI_MAX];
 
@@ -1308,7 +1322,14 @@ struct bgp_nexthop {
 #define BGP_ADDPATH_TX     2
 #define BGP_ADDPATH_ID_LEN 4
 
-#define BGP_ADDPATH_TX_ID_FOR_DEFAULT_ORIGINATE 1
+/*
+ * Accessors for the synthetic default-originate net/path in the private table.
+ * Both return borrowed pointers valid for the lifetime of the bgp instance.
+ * Callers must NOT unlock the returned bgp_dest.
+ */
+extern struct bgp_dest *bgp_default_originate_dest(const struct bgp *bgp, afi_t afi, safi_t safi);
+extern struct bgp_path_info *bgp_default_originate_pi(const struct bgp *bgp, afi_t afi,
+						      safi_t safi);
 
 /* Route map direction */
 #define RMAP_IN  0
@@ -1320,10 +1341,6 @@ struct bgp_nexthop {
 #define BGP_GTSM_HOPS_CONNECTED 1
 
 /* Advertise map */
-#define CONDITION_NON_EXIST	false
-#define CONDITION_EXIST		true
-
-enum update_type { UPDATE_TYPE_WITHDRAW, UPDATE_TYPE_ADVERTISE };
 
 #include "filter.h"
 
@@ -1364,12 +1381,12 @@ struct bgp_filter {
 		char *aname;
 		struct route_map *amap;
 
-		bool condition;
-
 		char *cname;
 		struct route_map *cmap;
+		bool is_exist_map;
 
-		enum update_type update_type;
+		bool condition_met;	  /* run-time status */
+		bool condition_evaluated; /* first evaluation done */
 	} advmap;
 };
 
@@ -2117,8 +2134,8 @@ struct peer {
 /* received extended format encoding for OPEN message */
 #define PEER_STATUS_EXT_OPT_PARAMS_LENGTH	 (1U << 5)
 #define PEER_STATUS_BFD_STRICT_HOLD_TIME_EXPIRED (1U << 6) /* BFD strict hold time expired */
-#define PEER_STATUS_COND_ADV_PENDING		 (1U << 7) /* conditional advertisement pending */
 #define PEER_STATUS_BFD_STRICT_HOLD		 (1U << 8) /* BFD strict mode holds the connection */
+#define PEER_STATUS_NSF_NOTIFY			 (1U << 9) /* NSF wait after a NOTIFICATION */
 
 	/* Peer status af flags (reset in bgp_stop) */
 	uint16_t af_sflags[AFI_MAX][SAFI_MAX];
@@ -2400,7 +2417,10 @@ struct peer {
 		 * BFD session does not enter the Up state.
 		 */
 		struct event *t_hold_timer;
-		/* Single-hop install held back until the egress interface is known. */
+		/*
+		 * Install held back until the single-hop session is keyed, or
+		 * until the peer reconnects after bgp_stop() uninstalled it.
+		 */
 		bool install_pending;
 	} * bfd_config;
 
@@ -2410,10 +2430,6 @@ struct peer {
 
 	/* Extended Message Support */
 	uint16_t max_packet_size;
-
-	/* Conditional advertisement */
-	bool advmap_config_change[AFI_MAX][SAFI_MAX];
-	bool advmap_table_change;
 
 	/* set TCP max segment size */
 	uint32_t tcp_mss;
@@ -2816,6 +2832,7 @@ extern struct bgp *bgp_lookup_by_name(const char *name);
 extern struct bgp *bgp_lookup_by_name_filter(const char *name, bool filter_auto);
 extern struct bgp *bgp_lookup_by_vrf_id(vrf_id_t vrf_id);
 extern struct bgp *bgp_get_evpn(void);
+extern struct bgp *bgp_get_evpn_fallback(void);
 extern void bgp_set_evpn(struct bgp *bgp);
 extern struct peer *peer_lookup(struct bgp *bgp, union sockunion *su);
 extern struct peer *peer_lookup_by_conf_if(struct bgp *bgp, const char *ifname);
@@ -3059,11 +3076,9 @@ extern int peer_unsuppress_map_set(struct peer *peer, afi_t afi, safi_t safi,
 				   struct route_map *route_map);
 
 extern int peer_advertise_map_set(struct peer *peer, afi_t afi, safi_t safi,
-				  const char *advertise_name,
-				  struct route_map *advertise_map,
-				  const char *condition_name,
-				  struct route_map *condition_map,
-				  bool condition);
+				  const char *advertise_name, struct route_map *advertise_map,
+				  const char *condition_name, struct route_map *condition_map,
+				  bool is_exist_map);
 
 extern int peer_password_set(struct peer *peer, const char *password);
 extern int peer_password_unset(struct peer *peer);
@@ -3071,11 +3086,9 @@ extern int peer_password_unset(struct peer *peer);
 extern int peer_unsuppress_map_unset(struct peer *peer, afi_t afi, safi_t safi);
 
 extern int peer_advertise_map_unset(struct peer *peer, afi_t afi, safi_t safi,
-				    const char *advertise_name,
-				    struct route_map *advertise_map,
-				    const char *condition_name,
-				    struct route_map *condition_map,
-				    bool condition);
+				    const char *advertise_name, struct route_map *advertise_map,
+				    const char *condition_name, struct route_map *condition_map,
+				    bool is_exist_map);
 
 extern int peer_maximum_prefix_set(struct peer *peer, afi_t afi, safi_t safi, uint32_t max,
 				   uint8_t threshold, int warning, uint16_t restart, bool force);

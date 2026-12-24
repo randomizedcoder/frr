@@ -874,6 +874,10 @@ static void format_item_ext_subtlvs(struct isis_ext_subtlvs *exts, struct sbuf *
 				json_object_string_add(srv6_endx_sid_json, "behavior",
 						       srv6_endpoint_behavior_codepoint2str(
 							       adj->behavior));
+				json_object_int_add(srv6_endx_sid_json, "behaviorCode",
+						    adj->behavior);
+				json_object_string_addf(srv6_endx_sid_json, "flags", "0x%x",
+							adj->flags);
 				json_object_boolean_add(srv6_endx_sid_json, "flagB",
 							!!(adj->flags &
 							   EXT_SUBTLV_LINK_SRV6_ENDX_SID_BFLG));
@@ -929,6 +933,10 @@ static void format_item_ext_subtlvs(struct isis_ext_subtlvs *exts, struct sbuf *
 				json_object_string_add(srv6_lan_endx_sid_json, "behavior",
 						       srv6_endpoint_behavior_codepoint2str(
 							       lan->behavior));
+				json_object_int_add(srv6_lan_endx_sid_json, "behaviorCode",
+						    lan->behavior);
+				json_object_string_addf(srv6_lan_endx_sid_json, "flags", "0x%x",
+							lan->flags);
 				json_object_boolean_add(srv6_lan_endx_sid_json, "flagB",
 							!!(lan->flags &
 							   EXT_SUBTLV_LINK_SRV6_ENDX_SID_BFLG));
@@ -2536,6 +2544,8 @@ static void format_item_srv6_end_sid(uint16_t mtid, struct isis_item *i, struct 
 		json_object_object_add(json, "srv6EndSid", sid_json);
 		json_object_string_add(sid_json, "endpointBehavior",
 				       srv6_endpoint_behavior_codepoint2str(sid->behavior));
+		json_object_int_add(sid_json, "endpointBehaviorCode", sid->behavior);
+		json_object_string_addf(sid_json, "flags", "0x%x", sid->flags);
 		json_object_string_addf(sid_json, "sidValue", "%pI6", &sid->sid);
 		if (sid->subsubtlvs) {
 			struct json_object *subtlvs_json;
@@ -4864,6 +4874,17 @@ static void format_tlv_router_cap_json(const struct isis_router_cap *router_cap,
 	/* Segment Routing Node MSD as per RFC8491 section #2 */
 	if (router_cap->msd != 0)
 		json_object_int_add(json, "msd", router_cap->msd);
+
+	/* SRv6 Capabilities as per RFC9352 section #2 */
+	if (router_cap->srv6_cap.is_srv6_capable) {
+		struct json_object *srv6_json;
+
+		srv6_json = json_object_new_object();
+		json_object_object_add(cap_json, "srv6Capabilities", srv6_json);
+		json_object_string_addf(srv6_json, "flags", "0x%x", router_cap->srv6_cap.flags);
+		json_object_boolean_add(srv6_json, "flagO",
+					SUPPORTS_SRV6_OAM(&router_cap->srv6_cap));
+	}
 }
 
 static void format_tlv_router_cap(const struct isis_router_cap *router_cap, struct sbuf *buf,
@@ -8059,7 +8080,7 @@ static void tlvs_ipv4_addresses_to_adj(struct isis_tlvs *tlvs, struct isis_adjac
 		else
 			addr = addr->next;
 
-		if (!memcmp(&adj->ipv4_addresses[i], &addr->addr, sizeof(addr->addr)))
+		if (!IPV4_ADDR_CMP(&adj->ipv4_addresses[i], &addr->addr))
 			continue;
 
 		*changed = true;
@@ -8099,7 +8120,7 @@ static void tlvs_ipv6_addresses_to_adj(struct isis_tlvs *tlvs, struct isis_adjac
 		else
 			addr = addr->next;
 
-		if (!memcmp(&adj->ll_ipv6_addrs[i], &addr->addr, sizeof(addr->addr)))
+		if (!IPV6_ADDR_CMP(&adj->ll_ipv6_addrs[i], &addr->addr))
 			continue;
 
 		*changed = true;
@@ -8141,7 +8162,7 @@ static void tlvs_global_ipv6_addresses_to_adj(struct isis_tlvs *tlvs, struct isi
 		else
 			addr = addr->next;
 
-		if (!memcmp(&adj->global_ipv6_addrs[i], &addr->addr, sizeof(addr->addr)))
+		if (!IPV6_ADDR_CMP(&adj->global_ipv6_addrs[i], &addr->addr))
 			continue;
 
 		*changed = true;

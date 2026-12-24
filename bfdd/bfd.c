@@ -390,6 +390,19 @@ struct bfd_session *bs_peer_find(struct bfd_peer_cfg *bpc)
 }
 
 /*
+ * Arm a session's detection timer. An S-BFD initiator has its own: its remote
+ * discriminator is configuration (RFC 7880, Section 7.3.2), which the classic
+ * timer clears once a Detection Time passes in Down.
+ */
+static void bs_recvtimer_start(struct bfd_session *bs)
+{
+	if (bs->bfd_mode == BFD_MODE_TYPE_SBFD_INIT)
+		sbfd_init_recvtimer_update(bs);
+	else
+		bfd_recvtimer_update(bs);
+}
+
+/*
  * Starts a disabled BFD session.
  *
  * A session is disabled when the specified interface/VRF doesn't exist
@@ -401,10 +414,6 @@ int bfd_session_enable(struct bfd_session *bs)
 	struct vrf *vrf = NULL;
 	struct bfd_vrf_global *bvrf;
 	int psock;
-
-	/* We are using data plane, we don't need software. */
-	if (bs->bdc)
-		return 0;
 
 	/*
 	 * If the interface or VRF doesn't exist, then we must register
@@ -435,6 +444,24 @@ int bfd_session_enable(struct bfd_session *bs)
 				bs->key.ifname, vrf->name);
 			return 0;
 		}
+	}
+
+	/*
+	 * We are using data plane, we don't need software. The interface or
+	 * VRF may be new, after they were deleted and created again; the
+	 * data plane is told, since it places the session by its interface.
+	 * A session configured without an interface keeps the one learned
+	 * from its peer's packets.
+	 */
+	if (bs->bdc) {
+		if (!bs->key.ifname[0])
+			ifp = bs->ifp;
+		if (bs->vrf != vrf || bs->ifp != ifp) {
+			bs->vrf = vrf;
+			bs->ifp = ifp;
+			bfd_dplane_update_session(bs);
+		}
+		return 0;
 	}
 
 	/* Assign interface/VRF pointers. */
@@ -515,7 +542,7 @@ int bfd_session_enable(struct bfd_session *bs)
 			sbfd_echo_recvtimer_update(bs);
 			ptm_bfd_start_xmt_timer(bs, true);
 		} else {
-			bfd_recvtimer_update(bs);
+			bs_recvtimer_start(bs);
 			ptm_bfd_start_xmt_timer(bs, false);
 		}
 	}
@@ -2008,7 +2035,7 @@ void bfd_set_shutdown(struct bfd_session *bs, bool shutdown)
 			bfd_recvtimer_delete(bs);
 			bfd_xmttimer_delete(bs);
 		} else {
-			bfd_recvtimer_update(bs);
+			bs_recvtimer_start(bs);
 			bfd_xmttimer_update(bs, bs->xmt_TO);
 		}
 	}
@@ -2584,7 +2611,7 @@ static void _sbfd_reflector_free(struct hash_bucket *hb, void *arg __attribute__
 {
 	struct sbfd_reflector *sr = hb->data;
 
-
+	sr->refcnt = 1;
 	sbfd_reflector_free(sr->discr);
 }
 
@@ -3055,11 +3082,19 @@ void sbfd_reflector_new(const uint32_t discr, struct in6_addr *sip)
 	struct bfd_vrf_global *bvrf;
 
 	sr = sbfd_discr_lookup(discr);
-	if (sr)
+	if (sr) {
+		/*
+		 * Another range already covers this discriminator. Validation
+		 * accepts that only when the source address is the same.
+		 */
+		memcpy(&sr->local, sip, sizeof(struct in6_addr));
+		sr->refcnt++;
 		return;
+	}
 
 	sr = XCALLOC(MTYPE_SBFD_REFLECTOR, sizeof(*sr));
 	sr->discr = discr;
+	sr->refcnt = 1;
 	memcpy(&sr->local, sip, sizeof(struct in6_addr));
 
 	sbfd_discr_insert(sr);
@@ -3085,6 +3120,15 @@ void sbfd_reflector_free(const uint32_t discr)
 	sr = sbfd_discr_lookup(discr);
 	if (!sr)
 		return;
+
+	/*
+	 * Another range still covers this discriminator. Those ranges share
+	 * a source address, so the address left here is the one that remains.
+	 */
+	if (sr->refcnt > 1) {
+		sr->refcnt--;
+		return;
+	}
 
 	sbfd_discr_delete(discr);
 	XFREE(MTYPE_SBFD_REFLECTOR, sr);

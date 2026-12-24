@@ -1165,10 +1165,8 @@ int ge_netlink_talk(netlink_parse_filter_t filter, struct nlmsghdr *n, struct ze
 	return netlink_talk_info(filter, n, &dp_info, startup, arg, nl_err);
 }
 
-/* Issue request message to kernel via netlink socket. GET messages
- * are issued through this interface.
- */
-int netlink_request(struct nlsock *nl, void *req)
+/* Issue a GET request using a reserved sequence number. */
+int netlink_request_seq(struct nlsock *nl, void *req, uint32_t seq)
 {
 	struct nlmsghdr *n = (struct nlmsghdr *)req;
 
@@ -1181,12 +1179,17 @@ int netlink_request(struct nlsock *nl, void *req)
 
 	/* Fill common fields for all requests. */
 	n->nlmsg_pid = nl->snl.nl_pid;
-	n->nlmsg_seq = ++nl->seq;
+	n->nlmsg_seq = seq;
 
 	if (netlink_send_msg(nl, req, n->nlmsg_len) == -1)
 		return -1;
 
 	return 0;
+}
+
+int netlink_request(struct nlsock *nl, void *req)
+{
+	return netlink_request_seq(nl, req, ++nl->seq);
 }
 
 static int nl_batch_read_resp(struct nl_batch *bth, struct nlsock *nl)
@@ -1220,7 +1223,8 @@ static int nl_batch_read_resp(struct nl_batch *bth, struct nlsock *nl)
 
 			while ((ctx = dplane_ctx_dequeue(&(bth->ctx_list))) !=
 			       NULL) {
-				if (status == -1) {
+				/* Not sent: the kernel failure is not theirs. */
+				if (status == -1 && !dplane_ctx_is_skip_kernel(ctx)) {
 					dplane_ctx_set_status(
 						ctx,
 						ZEBRA_DPLANE_REQUEST_FAILURE);
@@ -1420,7 +1424,8 @@ static void nl_batch_send(struct nl_batch *bth)
 		if (ctx == NULL)
 			break;
 
-		if (err) {
+		/* Not sent: the kernel failure is not theirs. */
+		if (err && !dplane_ctx_is_skip_kernel(ctx)) {
 			dplane_ctx_set_status(ctx,
 					      ZEBRA_DPLANE_REQUEST_FAILURE);
 			if (err_errno)
@@ -1540,6 +1545,8 @@ static enum netlink_msg_status nl_put_msg(struct nl_batch *bth,
 	case DPLANE_OP_RULE_UPDATE:
 		return netlink_put_rule_update_msg(bth, ctx);
 
+	case DPLANE_OP_MROUTE_INSTALL:
+	case DPLANE_OP_MROUTE_DELETE:
 	case DPLANE_OP_SYS_ROUTE_ADD:
 	case DPLANE_OP_SYS_ROUTE_DELETE:
 	case DPLANE_OP_ROUTE_NOTIFY:
@@ -1558,6 +1565,7 @@ static enum netlink_msg_status nl_put_msg(struct nl_batch *bth,
 	case DPLANE_OP_VLAN_INSTALL:
 	case DPLANE_OP_FDB_READ:
 	case DPLANE_OP_NEIGH_READ:
+	case DPLANE_OP_INTF_READ:
 	case DPLANE_OP_TC_QDISC_READ:
 	case DPLANE_OP_TC_QDISC_NOTIFY:
 	case DPLANE_OP_TUNNEL_NOTIFY:

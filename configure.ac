@@ -92,6 +92,7 @@ if $path_warn_banner; then
 fi
 
 frr_libstatedir="\${localstatedir}/lib/frr"
+frr_logdir="\${localstatedir}/log/frr"
 
 dnl -----------------------------------
 dnl Get hostname and other information.
@@ -875,6 +876,11 @@ AC_ARG_ENABLE([version_build_config],
 AC_ARG_ENABLE([python_runtime],
   AS_HELP_STRING([--disable-python-runtime], [do not install python scripts or have python runtime dependency]))
 
+AC_ARG_ENABLE([pim_southbound],
+  AS_HELP_STRING([--disable-pim-southbound], [do not build vendor PIM southbound support]))
+AC_ARG_ENABLE([pim6_southbound],
+  AS_HELP_STRING([--disable-pim6-southbound], [do not build vendor PIMv6 southbound support]))
+
 ##
 ## gperftools tcmalloc version, more complete than "minimal"
 ##
@@ -1377,6 +1383,8 @@ case "$host_os" in
     dnl how to fix it but no real progress on implementation
     dnl when they fix it, remove this
     AC_DEFINE([IPV6_MINHOPCOUNT], [73], [Linux ipv6 Min Hop Count])
+    AC_DEFINE([IPV6_FLOWINFO], [11], [Linux IPv6 flow identification])
+    AC_DEFINE([IPV6_FLOWINFO_SEND], [33], [Linux send IPv6 flow identification])
 
     is_linux=true
     ;;
@@ -1930,6 +1938,20 @@ AS_IF([test "$enable_ldpd" != "no"], [
   AC_DEFINE([HAVE_LDPD], [1], [ldpd])
 ])
 
+dnl nhrpd needs Linux kernel APIs (netlink, NFLOG), so only build it there.
+if test "$enable_nhrpd" != "no"; then
+AC_MSG_CHECKING([for nhrpd OS support])
+case "$host_os" in
+  linux*)
+    AC_MSG_RESULT([yes])
+    ;;
+  *)
+    AC_MSG_RESULT([no])
+    enable_nhrpd="no"
+    ;;
+esac
+fi
+
 AS_IF([test "$enable_nhrpd" != "no"], [
   AC_DEFINE([HAVE_NHRPD], [1], [nhrpd])
 ])
@@ -2020,11 +2042,6 @@ case "$host_os" in
         fi
         ;;
     esac
-    ;;
-  *)
-    if test "$enable_nhrpd" = "yes"; then
-      AC_MSG_ERROR([nhrpd requires kernel APIs that are only present on Linux.])
-    fi
     ;;
 esac
 
@@ -2288,6 +2305,57 @@ case "$host_os" in
     ;;
 esac
 fi
+
+dnl ------------------------------------
+dnl PIM southbound needs zebra's FPM (Linux only)
+dnl
+dnl Built by default when supported, explicitly asking for it
+dnl (--enable-pim-southbound) fails when it is not.
+dnl ------------------------------------
+if test "$enable_pim_southbound" != "no"; then
+  AC_MSG_CHECKING([for PIM southbound support])
+  if test "$enable_pimd" = "no"; then
+    AC_MSG_RESULT([no (pimd disabled)])
+    if test "$enable_pim_southbound" = "yes"; then
+      AC_MSG_ERROR([--enable-pim-southbound requires pimd])
+    fi
+    enable_pim_southbound="no"
+  else
+    case "$host_os" in
+      linux*)
+        AC_MSG_RESULT([yes])
+        enable_pim_southbound="yes"
+        ;;
+      *)
+        AC_MSG_RESULT([no])
+        if test "$enable_pim_southbound" = "yes"; then
+          AC_MSG_ERROR([--enable-pim-southbound is only supported on Linux])
+        fi
+        enable_pim_southbound="no"
+        ;;
+    esac
+  fi
+fi
+if test "$enable_pim_southbound" = "yes"; then
+  AC_DEFINE([PIM_SOUTHBOUND_COMMON], [1], [PIM southbound common code])
+fi
+if test "$enable_pim6_southbound" != "no"; then
+  dnl pim6d is only enabled on Linux.
+  AC_MSG_CHECKING([for PIMv6 southbound support])
+  if test "$enable_pim6d" = "no"; then
+    AC_MSG_RESULT([no (pim6d disabled)])
+    if test "$enable_pim6_southbound" = "yes"; then
+      AC_MSG_ERROR([--enable-pim6-southbound requires pim6d (Linux only)])
+    fi
+    enable_pim6_southbound="no"
+  else
+    AC_MSG_RESULT([yes])
+    enable_pim6_southbound="yes"
+    AC_DEFINE([PIM_SOUTHBOUND_COMMON], [1], [PIM southbound common code])
+  fi
+fi
+AM_CONDITIONAL([PIM_SOUTHBOUND], [test "$enable_pim_southbound" = "yes"])
+AM_CONDITIONAL([PIM6_SOUTHBOUND], [test "$enable_pim6_southbound" = "yes"])
 
 dnl -------------------------------------
 dnl VRRP is only supported on linux
@@ -2688,6 +2756,8 @@ if test "$enable_backtrace" != "no" ; then
           backtrace_ok=true
         ])
       ], [
+        case "$host_os" in
+        openbsd*)
         # OpenBSD. no idea why the header file is under C++, but it is
         ac_cflags_save="$CFLAGS"
         CFLAGS="$CFLAGS -I/usr/include/c++/v1"
@@ -2711,6 +2781,8 @@ if test "$enable_backtrace" != "no" ; then
 	  LIBS="$ac_libs_save"
         ])
         CFLAGS="$ac_cflags_save"
+        ;;
+        esac
       ])
     ])
     if test "$enable_backtrace" = "libunwind" -a "$backtrace_ok" = "false"; then
@@ -2848,6 +2920,7 @@ AX_SUBST_EXPANDED([sbindir])
 AX_SUBST_EXPANDED([frr_sysconfdir])
 AX_SUBST_EXPANDED([frr_runstatedir])
 AX_SUBST_EXPANDED([frr_libstatedir])
+AX_SUBST_EXPANDED([frr_logdir])
 AX_SUBST_EXPANDED([moduledir])
 AX_SUBST_EXPANDED([pkgconfigdir])
 AX_SUBST_EXPANDED([yangmodelsdir])
@@ -2944,6 +3017,7 @@ AC_CONFIG_FILES([tools/watchfrr.sh], [chmod +x tools/watchfrr.sh])
 AC_CONFIG_FILES([tools/frrinit.sh], [chmod +x tools/frrinit.sh])
 AC_CONFIG_FILES([tools/frrcommon.sh])
 AC_CONFIG_FILES([tools/frr-reload.py], [chmod +x tools/frr-reload.py])
+AC_CONFIG_FILES([tools/generate_support_bundle.py], [chmod +x tools/generate_support_bundle.py])
 AC_CONFIG_FILES([tools/frr.service])
 AC_CONFIG_FILES([tools/frr@.service])
 AC_CONFIG_FILES([frr.pc], [ln -sf ../frr.pc tools/frr.pc])
@@ -3026,6 +3100,7 @@ linker flags            : ${LDFLAGS} ${SAN_FLAGS} ${LIBS} ${LIBCAP} ${LIBREADLIN
 local state file dir    : ${e_frr_libstatedir}
 run state file dir      : ${e_frr_runstatedir}
 config file directory   : ${e_frr_sysconfdir}
+log file directory      : ${e_frr_logdir}
 module directory        : ${e_moduledir}
 pkgconfig directory     : ${e_pkgconfigdir}
 script directory        : ${e_scriptdir}
