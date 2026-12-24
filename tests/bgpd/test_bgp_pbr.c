@@ -438,6 +438,7 @@ static bool run_icmp_case(const struct icmp_case *tc)
 	static struct bgp bgp;
 	struct bgp_path_info path = {};
 	struct bgp_pbr_entry_main api = tc->rule;
+	unsigned long leftover;
 
 	api.type = BGP_PBR_IPSET;
 	api.afi = AFI_IP;
@@ -458,8 +459,14 @@ static bool run_icmp_case(const struct icmp_case *tc)
 	nentries = 0;
 	bgp_pbr_init(&bgp);
 	bgp_pbr_handle_entry(&bgp, &path, &api, true);
+	bgp_pbr_handle_entry(&bgp, &path, &api, false);
+	leftover = hashcount(bgp.pbr_match_hash);
 	bgp_pbr_cleanup(&bgp);
 
+	if (leftover) {
+		printf("    removal left %lu ipsets\n", leftover);
+		return false;
+	}
 	if (nentries != tc->count) {
 		printf("    got %zu entries, expected %zu\n", nentries, tc->count);
 		return false;
