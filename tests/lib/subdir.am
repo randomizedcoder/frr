@@ -150,6 +150,7 @@ tests_lib_test_assert_CPPFLAGS = $(TESTS_CPPFLAGS)
 tests_lib_test_assert_LDADD = $(ALL_TESTS_LDADD)
 tests_lib_test_assert_SOURCES = tests/lib/test_assert.c
 EXTRA_DIST += tests/lib/test_assert.py
+EXTRA_DIST += tests/lib/test_frrtrace.py
 
 
 check_PROGRAMS += tests/lib/test_atomlist
