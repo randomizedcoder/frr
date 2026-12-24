@@ -2840,6 +2840,115 @@ int kernel_get_ipmr_sg_stats(struct zebra_vrf *zvrf, void *in)
 	return suc;
 }
 
+ssize_t netlink_mroute_encode(const struct zebra_dplane_ctx *ctx, void *nl_buf, size_t nl_buf_len)
+{
+	const struct nlsock *nl;
+	const struct mroute_oif_list_head *output_ifs;
+	struct rtnexthop *rtnh;
+	struct rtattr *rta;
+	const struct ipaddr *ipa;
+	size_t output_ifs_num;
+	uint32_t table_id;
+	struct mrt_extra_attr met = {};
+	struct {
+		struct nlmsghdr n;
+		struct rtmsg rtm;
+	} *req = nl_buf;
+
+	if (nl_buf_len < sizeof(*req))
+		return -1;
+
+	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	if (nl == NULL)
+		return -1;
+
+	/* The attributes fill the rest (all are 4 byte multiples: no padding). */
+	memset(req, 0, sizeof(*req));
+	req->n.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
+	req->n.nlmsg_flags = NLM_F_REQUEST;
+	req->n.nlmsg_pid = nl->snl.nl_pid;
+	if (dplane_ctx_get_op(ctx) == DPLANE_OP_MROUTE_INSTALL)
+		req->n.nlmsg_type = RTM_NEWROUTE;
+	else
+		req->n.nlmsg_type = RTM_DELROUTE;
+
+	if (IS_IPADDR_V6(dplane_ctx_get_mroute_group(ctx))) {
+		req->rtm.rtm_family = RTNL_FAMILY_IP6MR;
+		req->rtm.rtm_dst_len = IPV6_MAX_BITLEN;
+		req->rtm.rtm_src_len = IPV6_MAX_BITLEN;
+	} else {
+		req->rtm.rtm_family = RTNL_FAMILY_IPMR;
+		req->rtm.rtm_dst_len = IPV4_MAX_BITLEN;
+		req->rtm.rtm_src_len = IPV4_MAX_BITLEN;
+	}
+	req->rtm.rtm_tos = 0;
+	table_id = dplane_ctx_get_table(ctx);
+	req->rtm.rtm_table = table_id < 256 ? table_id : RT_TABLE_UNSPEC;
+	req->rtm.rtm_protocol = RTPROT_MROUTED;
+	req->rtm.rtm_scope = RT_SCOPE_UNIVERSE;
+	req->rtm.rtm_type = RTN_MULTICAST;
+
+	if (!nl_attr_put32(&req->n, (unsigned int)nl_buf_len, RTA_IIF,
+			   dplane_ctx_get_mroute_if_input(ctx)))
+		return -1;
+	if (req->rtm.rtm_family == RTNL_FAMILY_IP6MR) {
+		if (!nl_attr_put(&req->n, (unsigned int)nl_buf_len, RTA_SRC,
+				 &dplane_ctx_get_mroute_source(ctx)->ipaddr_v6, IPV6_MAX_BYTELEN) ||
+		    !nl_attr_put(&req->n, (unsigned int)nl_buf_len, RTA_DST,
+				 &dplane_ctx_get_mroute_group(ctx)->ipaddr_v6, IPV6_MAX_BYTELEN))
+			return -1;
+	} else {
+		if (!nl_attr_put32(&req->n, (unsigned int)nl_buf_len, RTA_SRC,
+				   dplane_ctx_get_mroute_source(ctx)->ipaddr_v4.s_addr) ||
+		    !nl_attr_put32(&req->n, (unsigned int)nl_buf_len, RTA_DST,
+				   dplane_ctx_get_mroute_group(ctx)->ipaddr_v4.s_addr))
+			return -1;
+	}
+	if (!nl_attr_put32(&req->n, (unsigned int)nl_buf_len, RTA_TABLE, table_id))
+		return -1;
+
+	dplane_ctx_get_mroute_if_output(ctx, &output_ifs, &output_ifs_num);
+	if (output_ifs_num) {
+		const struct mroute_oif_arg *oif;
+
+		rta = nl_attr_nest(&req->n, (unsigned int)nl_buf_len, RTA_MULTIPATH);
+		if (rta == NULL)
+			return -1;
+
+		for (oif = mroute_oif_list_const_first(output_ifs); oif;
+		     oif = mroute_oif_list_const_next(output_ifs, oif)) {
+			rtnh = nl_attr_rtnh(&req->n, (unsigned int)nl_buf_len);
+			if (rtnh == NULL)
+				return -1;
+
+			rtnh->rtnh_len = sizeof(*rtnh);
+			rtnh->rtnh_ifindex = oif->index;
+		}
+		nl_attr_nest_end(&req->n, rta);
+	}
+
+	met.flags = dplane_ctx_get_mroute_flags(ctx);
+	met.notif_idx = dplane_ctx_get_mroute_if_notif_idx(ctx);
+	met.spt_threshold = dplane_ctx_get_mroute_spt_threshold(ctx);
+
+	ipa = dplane_ctx_get_mroute_local(ctx);
+	if (ipa->ipa_type == IPADDR_V4)
+		memcpy(&met.local, &ipa->ipaddr_v4, sizeof(ipa->ipaddr_v4));
+	else
+		memcpy(&met.local, &ipa->ipaddr_v6, sizeof(ipa->ipaddr_v6));
+
+	ipa = dplane_ctx_get_mroute_remote(ctx);
+	if (ipa->ipa_type == IPADDR_V4)
+		memcpy(&met.remote, &ipa->ipaddr_v4, sizeof(ipa->ipaddr_v4));
+	else
+		memcpy(&met.remote, &ipa->ipaddr_v6, sizeof(ipa->ipaddr_v6));
+
+	if (!nl_attr_put(&req->n, (unsigned int)nl_buf_len, RTA_MRT_EXTRA, &met, sizeof(met)))
+		return -1;
+
+	return req->n.nlmsg_len;
+}
+
 /* Char length to debug ID with */
 #define ID_LENGTH 10
 
@@ -3911,8 +4020,20 @@ static ssize_t netlink_neigh_update_msg_encode(
 			return 0;
 	}
 
+	/*
+	 * For EVPN type-3 (IMET) flood entries the access VLAN is otherwise
+	 * only implied by the vxlan interface ifindex. Advertise it like
+	 * type-2 entries carry it (NDA_VLAN, next to NDA_SRC_VNI) so that
+	 * data plane implementations which do not own a kernel vxlan
+	 * netdevice can associate the entry with its bridge domain. The
+	 * kernel ignores NDA_VLAN on a vxlan FDB entry.
+	 */
 	if (op == DPLANE_OP_VTEP_ADD || op == DPLANE_OP_VTEP_DELETE) {
 		vni_t vni = dplane_ctx_neigh_get_vni(ctx);
+		vlanid_t vid = dplane_ctx_neigh_get_vid(ctx);
+
+		if (vid > 0 && !nl_attr_put16(&req->n, datalen, NDA_VLAN, vid))
+			return 0;
 
 		if (vni > 0) {
 			if (!nl_attr_put32(&req->n, datalen, NDA_SRC_VNI, vni))
@@ -3927,9 +4048,8 @@ static ssize_t netlink_neigh_update_msg_encode(
  * Add remote VTEP to the flood list for this VxLAN interface (VNI). This
  * is done by adding an FDB entry with a MAC of 00:00:00:00:00:00.
  */
-static ssize_t
-netlink_vxlan_flood_update_ctx(const struct zebra_dplane_ctx *ctx, int cmd,
-			       void *buf, size_t buflen)
+ssize_t netlink_vxlan_flood_update_ctx(const struct zebra_dplane_ctx *ctx, int cmd, void *buf,
+				       size_t buflen)
 {
 	struct ethaddr dst_mac = {.octet = {0}};
 	int proto = RTPROT_ZEBRA;
@@ -3942,7 +4062,7 @@ netlink_vxlan_flood_update_ctx(const struct zebra_dplane_ctx *ctx, int cmd,
 			   nl_msg_type_to_str(cmd), nl_family_to_str(PF_BRIDGE),
 			   dplane_ctx_get_ifname(ctx), dplane_ctx_get_ifindex(ctx),
 			   dplane_ctx_neigh_get_vni(ctx), &dst_mac,
-			   dplane_ctx_neigh_get_ipaddr(ctx), dplane_ctx_mac_get_vlan(ctx));
+			   dplane_ctx_neigh_get_ipaddr(ctx), dplane_ctx_neigh_get_vid(ctx));
 
 	return netlink_neigh_update_msg_encode(
 		ctx, cmd, (const void *)&dst_mac, ETH_ALEN,
@@ -4315,9 +4435,14 @@ void kernel_read_macfdb(struct zebra_dplane_ctx *ctx)
 
 /*
  * Netlink-specific handler for MAC updates using dataplane context object.
+ *
+ * `fpm`: encode for the FPM. A remote MAC is sent to the FPM as one entry
+ * (NTF_SELF | NTF_MASTER), so the removal of the VXLAN device's own entry
+ * (`DPLANE_MAC_SELF_ONLY`, the bridge's entry being already a local one in
+ * the kernel) is the removal of the whole remote MAC for it.
  */
-ssize_t netlink_macfdb_update_ctx(struct zebra_dplane_ctx *ctx, void *data,
-				  size_t datalen)
+ssize_t netlink_macfdb_update_ctx(struct zebra_dplane_ctx *ctx, void *data, size_t datalen,
+				  bool fpm)
 {
 	struct ipaddr vtep_ip;
 	vlanid_t vid;
@@ -4356,7 +4481,7 @@ ssize_t netlink_macfdb_update_ctx(struct zebra_dplane_ctx *ctx, void *data,
 		 */
 		if (update_flags & DPLANE_MAC_WAS_STATIC)
 			nfy = true;
-		if (update_flags & DPLANE_MAC_SELF_ONLY)
+		if ((update_flags & DPLANE_MAC_SELF_ONLY) && !fpm)
 			flags &= ~NTF_MASTER;
 	} else {
 		/* local mac */
@@ -4733,8 +4858,8 @@ int netlink_neigh_change(struct nlmsghdr *h, ns_id_t ns_id)
 /*
  * Utility neighbor-update function, using info from dplane context.
  */
-static ssize_t netlink_neigh_update_ctx(const struct zebra_dplane_ctx *ctx,
-					int cmd, void *buf, size_t buflen)
+ssize_t netlink_neigh_update_ctx(const struct zebra_dplane_ctx *ctx, int cmd, void *buf,
+				 size_t buflen)
 {
 	const struct ipaddr *ip;
 	const struct ethaddr *mac = NULL;
@@ -4885,11 +5010,15 @@ static ssize_t netlink_neigh_msg_encoder(struct zebra_dplane_ctx *ctx,
  * Update MAC, using dataplane context object.
  */
 
+static ssize_t netlink_macfdb_msg_encoder(struct zebra_dplane_ctx *ctx, void *data, size_t datalen)
+{
+	return netlink_macfdb_update_ctx(ctx, data, datalen, false);
+}
+
 enum netlink_msg_status netlink_put_mac_update_msg(struct nl_batch *bth,
 						   struct zebra_dplane_ctx *ctx)
 {
-	return netlink_batch_add_msg(bth, ctx, netlink_macfdb_update_ctx,
-				     false);
+	return netlink_batch_add_msg(bth, ctx, netlink_macfdb_msg_encoder, false);
 }
 
 enum netlink_msg_status
@@ -5066,7 +5195,7 @@ ssize_t netlink_mpls_multipath_msg_encode(int cmd, struct zebra_dplane_ctx *ctx,
  *   - INSTALL, cnt == 0 -> RTM_NEWNEXTHOP with NHA_FDB + NHA_GATEWAY
  *   - INSTALL, cnt  > 0 -> RTM_NEWNEXTHOP with NHA_FDB + NHA_GROUP
  */
-static ssize_t netlink_fdb_nh_msg_encode(struct zebra_dplane_ctx *ctx, void *buf, size_t buflen)
+ssize_t netlink_fdb_nh_msg_encode(struct zebra_dplane_ctx *ctx, void *buf, size_t buflen)
 {
 	struct {
 		struct nlmsghdr n;

@@ -413,6 +413,7 @@ struct bgp_path_info {
 # define BGP_ROUTE_RFP          4
 #endif
 #define BGP_ROUTE_IMPORTED     5        /* from another bgp instance/safi */
+#define BGP_ROUTE_SYNTHESIZED_DEFAULT 6	       /* synthetic default-originate path */
 
 	unsigned short instance;
 
@@ -642,7 +643,7 @@ struct bgp_aggregate {
 #define ADVERTISE_MAP_NAME(F)	((F)->advmap.aname)
 #define ADVERTISE_MAP(F)	((F)->advmap.amap)
 
-#define ADVERTISE_CONDITION(F)	((F)->advmap.condition)
+#define IS_EXIST_MAP(F) ((F)->advmap.is_exist_map)
 
 #define CONDITION_MAP_NAME(F)	((F)->advmap.cname)
 #define CONDITION_MAP(F)	((F)->advmap.cmap)
@@ -700,6 +701,11 @@ enum meta_queue_indexes {
 static inline void bgp_bump_version(struct bgp_dest *dest)
 {
 	dest->version = bgp_table_next_version(bgp_dest_table(dest));
+}
+
+static inline bool bgp_safi_has_rd_table(safi_t safi)
+{
+	return safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN;
 }
 
 static inline int bgp_fibupd_safi(safi_t safi)
@@ -782,50 +788,6 @@ static inline bool bgp_check_advertise(struct bgp *bgp, struct bgp_dest *dest,
 	return (!(BGP_SUPPRESS_FIB_ENABLED(bgp) &&
 		  CHECK_FLAG(dest->flags, BGP_NODE_FIB_INSTALL_PENDING) &&
 		 (!bgp_option_check(BGP_OPT_NO_FIB))));
-}
-
-/*
- * If we have a fib result and it failed to install( or was withdrawn due
- * to better admin distance we need to send down the wire a withdrawal.
- * This function assumes that bgp_check_advertise was already returned
- * as good to go.
- */
-static inline bool bgp_check_withdrawal(struct bgp *bgp, struct bgp_dest *dest,
-					safi_t safi)
-{
-	struct bgp_path_info *pi, *selected = NULL;
-
-	if (!bgp_fibupd_safi(safi) || !BGP_SUPPRESS_FIB_ENABLED(bgp))
-		return false;
-
-	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
-		if (CHECK_FLAG(pi->flags, BGP_PATH_SELECTED)) {
-			selected = pi;
-			continue;
-		}
-
-		if (pi->sub_type != BGP_ROUTE_NORMAL)
-			return true;
-	}
-
-	/*
-	 * pi is selected and bgp is dealing with a static route
-	 * ( ie a network statement of some sort ).  FIB installed
-	 * is irrelevant
-	 *
-	 * I am not sure what the above for loop is wanted in this
-	 * manner at this point.  But I do know that if I have
-	 * a static route that is selected and it's the one
-	 * being checked for should I withdrawal we do not
-	 * want to withdraw the route on installation :)
-	 */
-	if (selected && selected->sub_type == BGP_ROUTE_STATIC)
-		return false;
-
-	if (CHECK_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED))
-		return false;
-
-	return true;
 }
 
 /* called before bgp_process() */
@@ -1025,6 +987,7 @@ extern void bgp_aggregate_increment(struct bgp *bgp, const struct prefix *p,
 extern void bgp_aggregate_decrement(struct bgp *bgp, const struct prefix *p,
 				    struct bgp_path_info *path, afi_t afi,
 				    safi_t safi);
+extern void bgp_aggregate_router_id_update(struct bgp *bgp);
 
 extern uint8_t bgp_distance_apply(const struct prefix *p,
 				  struct bgp_path_info *path, afi_t afi,
@@ -1052,18 +1015,14 @@ extern void route_vty_out_overlay(struct vty *vty, const struct prefix *p,
 				  struct bgp_path_info *path, int display,
 				  json_object *json);
 
-extern void bgp_notify_conditional_adv_scanner(struct update_subgroup *subgrp);
-
 extern bool subgroup_process_announce_selected(struct update_subgroup *subgrp,
 					       struct bgp_path_info *selected,
 					       struct bgp_dest *dest, afi_t afi, safi_t safi,
 					       uint32_t addpath_tx_id);
 
-extern bool subgroup_announce_check(struct bgp_dest *dest,
-				    struct bgp_path_info *pi,
-				    struct update_subgroup *subgrp,
-				    const struct prefix *p, struct attr *attr,
-				    struct attr *post_attr);
+extern bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
+				    struct update_subgroup *subgrp, const struct prefix *p,
+				    struct attr *attr);
 
 /* for encap/vpn */
 extern struct bgp_dest *bgp_safi_node_lookup(struct bgp_table *table,

@@ -446,6 +446,7 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 	} else if (nhafi == AFI_IP6) {
 		struct in6_addr v6nhglobal, *mod_v6nhg;
 		struct in6_addr v6nhlocal, *mod_v6nhl;
+		struct in6_addr v6nhmapped;
 		int gnh_modified, lnh_modified;
 		size_t offset_nhglobal = vec->offset + 1;
 		size_t offset_nhlocal = vec->offset + 1;
@@ -511,19 +512,31 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 				mod_v6nhg = &peer->nexthop.v6_global;
 				gnh_modified = 1;
 			}
-		} else if (IN6_IS_ADDR_UNSPECIFIED(&v6nhglobal)) {
-			mod_v6nhg = &peer->nexthop.v6_global;
-			gnh_modified = 1;
-		} else if ((peer->sort == BGP_PEER_EBGP)
-			   && (!bgp_multiaccess_check_v6(v6nhglobal, peer))
-			   && !CHECK_FLAG(vec->flags,
-					  BPKT_ATTRVEC_FLAGS_RMAP_NH_UNCHANGED)
-			   && !peer_af_flag_check(
-				   peer, paf->afi, paf->safi,
-				   PEER_FLAG_NEXTHOP_UNCHANGED)) {
+		} else if (IN6_IS_ADDR_UNSPECIFIED(&v6nhglobal) ||
+			   ((peer->sort == BGP_PEER_EBGP) &&
+			    (!bgp_multiaccess_check_v6(v6nhglobal, peer)) &&
+			    !CHECK_FLAG(vec->flags, BPKT_ATTRVEC_FLAGS_RMAP_NH_UNCHANGED) &&
+			    !peer_af_flag_check(peer, paf->afi, paf->safi,
+						PEER_FLAG_NEXTHOP_UNCHANGED))) {
 			/* NOTE: not handling case where NH has new AFI
 			 */
-			mod_v6nhg = &peer->nexthop.v6_global;
+			if (paf->afi == AFI_IP6 &&
+			    (paf->safi == SAFI_MPLS_VPN || paf->safi == SAFI_LABELED_UNICAST) &&
+			    peer->connection->su.sa.sa_family == AF_INET &&
+			    peer->nexthop.v4.s_addr != INADDR_ANY &&
+			    !CHECK_FLAG(vec->flags, BPKT_ATTRVEC_FLAGS_SRV6_L3VPN)) {
+				/*
+				 * This router is the nexthop of a 6PE (RFC 4798)
+				 * or 6VPE (RFC 4659) route sent over an IPv4
+				 * session. The route rides IPv4 LSPs, so it
+				 * carries the IPv4-mapped form of the session's
+				 * local IPv4 address.
+				 */
+				ipv4_to_ipv4_mapped_ipv6(&v6nhmapped, peer->nexthop.v4);
+				mod_v6nhg = &v6nhmapped;
+			} else {
+				mod_v6nhg = &peer->nexthop.v6_global;
+			}
 			gnh_modified = 1;
 		}
 
@@ -1220,109 +1233,6 @@ struct bpacket *subgroup_withdraw_packet(struct update_subgroup *subgrp)
 	return NULL;
 }
 
-void subgroup_default_update_packet(struct update_subgroup *subgrp,
-				    struct attr *attr, struct peer *from)
-{
-	struct stream *s;
-	struct peer *peer;
-	struct prefix p;
-	unsigned long pos;
-	bgp_size_t total_attr_len;
-	afi_t afi;
-	safi_t safi;
-	struct bpacket_attr_vec_arr vecarr;
-	bool addpath_capable = false;
-	mpls_label_t label = MPLS_LABEL_IMPLICIT_NULL;
-	uint8_t num_labels = 0;
-	/* ' with addpath ID '          17
-	 * max strlen of uint32       + 10
-	 * +/- (just in case)         +  1
-	 * null terminator            +  1
-	 * ============================ 29 */
-	char tx_id_buf[30] = { 0 };
-	char attrstr[BUFSIZ] = { 0 };
-
-	if (DISABLE_BGP_ANNOUNCE)
-		return;
-
-	if (!subgrp)
-		return;
-
-	peer = SUBGRP_PEER(subgrp);
-	afi = SUBGRP_AFI(subgrp);
-	safi = SUBGRP_SAFI(subgrp);
-	bpacket_attr_vec_arr_reset(&vecarr);
-	addpath_capable = bgp_addpath_encode_tx(peer, afi, safi);
-
-	if (safi == SAFI_LABELED_UNICAST) {
-		label = mpls_lse_encode((afi == AFI_IP)
-						? MPLS_LABEL_IPV4_EXPLICIT_NULL
-						: MPLS_LABEL_IPV6_EXPLICIT_NULL,
-					0, 0, 1);
-		bgp_set_valid_label(&label);
-		num_labels = 1;
-	}
-
-	memset(&p, 0, sizeof(p));
-	p.family = afi2family(afi);
-	p.prefixlen = 0;
-
-	/* Only do expensive string formatting if debug or trace is enabled. */
-	if (bgp_debug_update(NULL, &p, subgrp->update_group, 0) ||
-	    frrtrace_enabled(frr_bgp, upd_send_update_default_originate)) {
-		attrstr[0] = '\0';
-
-		bgp_dump_attr(attr, attrstr, sizeof(attrstr));
-
-		if (addpath_capable)
-			snprintf(tx_id_buf, sizeof(tx_id_buf), " with addpath ID %u",
-				 BGP_ADDPATH_TX_ID_FOR_DEFAULT_ORIGINATE);
-		else
-			tx_id_buf[0] = '\0';
-
-		/* Logging the attribute. */
-		if (bgp_debug_update(NULL, &p, subgrp->update_group, 0))
-			zlog_debug("u%" PRIu64 ":s%" PRIu64 " send UPDATE %pFX%s %s",
-				   (SUBGRP_UPDGRP(subgrp))->id, subgrp->id, &p, tx_id_buf, attrstr);
-
-		frrtrace(4, frr_bgp, upd_send_update_default_originate,
-			 (SUBGRP_UPDGRP(subgrp))->id, subgrp->id, tx_id_buf, attrstr);
-	} else {
-		attrstr[0] = '\0';
-		tx_id_buf[0] = '\0';
-	}
-
-	s = stream_new(peer->max_packet_size);
-
-	/* Make BGP update packet. */
-	bgp_packet_set_marker(s, BGP_MSG_UPDATE);
-
-	/* Unfeasible Routes Length. */
-	stream_putw(s, 0);
-
-	/* Make place for total attribute length.  */
-	pos = stream_get_endp(s);
-	stream_putw(s, 0);
-	total_attr_len = bgp_packet_attribute(NULL, peer, s, attr, &vecarr, &p, afi, safi, from,
-					      NULL, &label, num_labels, 0, addpath_capable,
-					      BGP_ADDPATH_TX_ID_FOR_DEFAULT_ORIGINATE, NULL, NULL,
-					      false);
-
-	/* Set Total Path Attribute Length. */
-	stream_putw_at(s, pos, total_attr_len);
-
-	/* NLRI set. */
-	if (p.family == AF_INET && safi == SAFI_UNICAST
-	    && !peer_cap_enhe(peer, afi, safi))
-		bgp_attr_stream_put_prefix_addpath(s, &p, addpath_capable,
-						   BGP_ADDPATH_TX_ID_FOR_DEFAULT_ORIGINATE);
-
-	/* Set size. */
-	bgp_packet_set_size(s);
-
-	(void)bpacket_queue_add(SUBGRP_PKTQ(subgrp), s, &vecarr);
-	subgroup_trigger_write(subgrp);
-}
 
 /*
  * Withdraw a table route for the default prefix (0.0.0.0/0 or ::/0).
@@ -1410,96 +1320,6 @@ void subgroup_table_default_withdraw_packet(struct update_subgroup *subgrp, uint
 	(void)bpacket_queue_add(SUBGRP_PKTQ(subgrp), s, NULL);
 }
 
-void subgroup_default_withdraw_packet(struct update_subgroup *subgrp)
-{
-	struct peer *peer;
-	struct stream *s;
-	struct prefix p;
-	unsigned long attrlen_pos = 0;
-	unsigned long cp;
-	bgp_size_t unfeasible_len;
-	bgp_size_t total_attr_len = 0;
-	size_t mp_start = 0;
-	size_t mplen_pos = 0;
-	afi_t afi;
-	safi_t safi;
-	bool addpath_capable = false;
-	/* ' with addpath ID '          17
-	 * max strlen of uint32       + 10
-	 * +/- (just in case)         +  1
-	 * null terminator            +  1
-	 * ============================ 29 */
-	char tx_id_buf[30] = {};
-
-	if (DISABLE_BGP_ANNOUNCE)
-		return;
-
-	peer = SUBGRP_PEER(subgrp);
-	afi = SUBGRP_AFI(subgrp);
-	safi = SUBGRP_SAFI(subgrp);
-	addpath_capable = bgp_addpath_encode_tx(peer, afi, safi);
-
-	memset(&p, 0, sizeof(p));
-	p.family = afi2family(afi);
-	p.prefixlen = 0;
-
-	if (addpath_capable)
-		snprintf(tx_id_buf, sizeof(tx_id_buf), " with addpath ID %u",
-			 BGP_ADDPATH_TX_ID_FOR_DEFAULT_ORIGINATE);
-
-	if (bgp_debug_update(NULL, &p, subgrp->update_group, 0))
-		zlog_debug("u%" PRIu64 ":s%" PRIu64
-			   " send UPDATE %pFX%s -- unreachable",
-			   (SUBGRP_UPDGRP(subgrp))->id, subgrp->id, &p,
-			   tx_id_buf);
-
-	frrtrace(3, frr_bgp, upd_send_withdraw_default_originate, (SUBGRP_UPDGRP(subgrp))->id,
-		 subgrp->id, tx_id_buf);
-
-	s = stream_new(peer->max_packet_size);
-
-	/* Make BGP update packet. */
-	bgp_packet_set_marker(s, BGP_MSG_UPDATE);
-
-	/* Unfeasible Routes Length. */;
-	cp = stream_get_endp(s);
-	stream_putw(s, 0);
-
-	/* Withdrawn Routes. */
-	if (p.family == AF_INET && safi == SAFI_UNICAST
-	    && !peer_cap_enhe(peer, afi, safi)) {
-		bgp_attr_stream_put_prefix_addpath(s, &p, addpath_capable,
-						   BGP_ADDPATH_TX_ID_FOR_DEFAULT_ORIGINATE);
-
-		unfeasible_len = stream_get_endp(s) - cp - 2;
-
-		/* Set unfeasible len.  */
-		stream_putw_at(s, cp, unfeasible_len);
-
-		/* Set total path attribute length. */
-		stream_putw(s, 0);
-	} else {
-		attrlen_pos = stream_get_endp(s);
-		stream_putw(s, 0);
-		mp_start = stream_get_endp(s);
-		mplen_pos = bgp_packet_mpunreach_start(s, afi, safi);
-		bgp_packet_mpunreach_prefix(s, &p, afi, safi, NULL, NULL, 0, addpath_capable,
-					    BGP_ADDPATH_TX_ID_FOR_DEFAULT_ORIGINATE, NULL, NULL);
-
-		/* Set the mp_unreach attr's length */
-		bgp_packet_mpunreach_end(s, mplen_pos);
-
-		/* Set total path attribute length. */
-		total_attr_len = stream_get_endp(s) - mp_start;
-		stream_putw_at(s, attrlen_pos, total_attr_len);
-	}
-
-	bgp_packet_set_size(s);
-
-	(void)bpacket_queue_add(SUBGRP_PKTQ(subgrp), s, NULL);
-	subgroup_trigger_write(subgrp);
-}
-
 static void
 bpacket_vec_arr_inherit_attr_flags(struct bpacket_attr_vec_arr *vecarr,
 				   enum bpacket_attr_vec_type type,
@@ -1536,6 +1356,9 @@ bpacket_vec_arr_inherit_attr_flags(struct bpacket_attr_vec_arr *vecarr,
 		       BATTR_RMAP_IPV6_LL_NHOP_CHANGED))
 		SET_FLAG(vecarr->entries[BGP_ATTR_VEC_NH].flags,
 			 BPKT_ATTRVEC_FLAGS_RMAP_IPV6_LNH_CHANGED);
+
+	if (bgp_attr_get_srv6_l3service(attr) || bgp_attr_get_srv6_vpn(attr))
+		SET_FLAG(vecarr->entries[BGP_ATTR_VEC_NH].flags, BPKT_ATTRVEC_FLAGS_SRV6_L3VPN);
 }
 
 /* Reset the Attributes vector array. The vector array is used to override

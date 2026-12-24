@@ -183,6 +183,26 @@ flavors (local LFA, Remote LFA and TI-LFA).
    Configure a prefix-list to select eligible PQ nodes for remote LFA
    backups (valid for all protected interfaces).
 
+.. clicmd:: redistribute ipv4 <kernel|connected|local|static|rip|ospf|bgp|eigrp|nhrp|babel|sharp|openfabric> <level-1|level-2> [metric (0-16777215)|route-map WORD]
+
+.. clicmd:: redistribute ipv6 <kernel|connected|local|static|ripng|ospf6|bgp|nhrp|babel|sharp|openfabric> <level-1|level-2> [metric (0-16777215)|route-map WORD]
+
+   Redistribute routes of the specified protocol into the given level-1 or
+   level-2 IS-IS database, with a fixed metric or a route-map filter when
+   given.  This is what allows IS-IS to originate externally learned routes,
+   and in particular to redistribute statically configured routes
+   (``static``) and connected subnets (``connected``).  The set of protocols
+   that may be named depends on the address family:
+
+   - ``ipv4``: ``kernel``, ``connected``, ``local``, ``static``, ``rip``,
+     ``ospf``, ``bgp``, ``eigrp``, ``nhrp``, ``babel``, ``sharp``,
+     ``openfabric``
+   - ``ipv6``: ``kernel``, ``connected``, ``local``, ``static``, ``ripng``,
+     ``ospf6``, ``bgp``, ``nhrp``, ``babel``, ``sharp``, ``openfabric``
+
+   Any default route is ignored unless the ``default-information originate``
+   command below is also specified.
+
 .. clicmd:: redistribute <ipv4 | ipv6> table (1-65535) <level-1 | level-2> [metric (0-16777215)|route-map WORD]
 
    Redistribute routes from a given routing table into the given ISIS
@@ -224,6 +244,75 @@ ISIS region
    command on the level-1-2 routers to enable it, and the ``no`` form to
    disable it again. Only the leaking of level-1 prefixes into level-2 is
    supported.
+
+.. _isis-multi-topology:
+
+Multi-Topology
+==============
+
+IS-IS multi-topology support (:rfc:`5120`) lets the router advertise
+several address-family topologies in its LSPs at the same time, so that
+other routers can compute an independent SPF and routing table for each
+of them. In addition to the standard topology, which is always present
+and cannot be enabled or disabled, the ``topology`` command accepts the
+following names:
+
+- ``ipv4-unicast``
+  IPv4 unicast (this is the standard topology, always present)
+- ``ipv6-unicast``
+  IPv6 unicast
+- ``ipv4-mgmt``
+  IPv4 management
+- ``ipv6-mgmt``
+  IPv6 management
+- ``ipv4-multicast``
+  IPv4 multicast
+- ``ipv6-multicast``
+  IPv6 multicast
+- ``ipv6-dstsrc``
+  IPv6 destination-source routing
+
+*isisd* runs an independent SPF and installs routes only for the
+standard, ``ipv6-unicast``, and ``ipv6-dstsrc`` topologies. The remaining
+names are accepted and advertised in the MT Router Information TLV of the
+local LSPs, so that other implementations can compute routes for those
+topologies, but *isisd* itself computes no routes for them.
+
+.. clicmd:: topology <standard|ipv4-unicast|ipv4-mgmt|ipv6-unicast|ipv4-multicast|ipv6-multicast|ipv6-mgmt|ipv6-dstsrc> [overload]
+
+   Enable (or, with the ``no`` form, disable) one of the additional
+   multi-topologies. ``standard`` and ``ipv4-unicast`` both refer to the
+   always-present standard topology and cannot be configured. The optional
+   ``overload`` keyword sets the overload bit for that topology only, so
+   the router advertises itself as overloaded in the given topology while
+   remaining usable in the others. Note that only the ``ipv6-unicast``
+   and ``ipv6-dstsrc`` topologies cause an independent SPF to be run;
+   enabling one of the other names only advertises the topology, *isisd*
+   does not compute routes for it.
+
+   Configuring any multi-topology requires wide metrics, i.e.
+   :clicmd:`metric-style wide` (which is the default). With a narrow metric
+   style, no additional topology may be enabled.
+
+For example, to run the IPv6 unicast topology in parallel with the standard
+one:
+
+.. code-block:: frr
+
+   router isis FOO
+    net 49.0001.0000.0000.0001.00
+    is-type level-1-2
+    topology ipv6-unicast
+
+.. warning::
+
+   Enabling a topology that carries prefixes moves those prefix
+   advertisements out of the standard topology; they are not advertised
+   in both. In this example the IPv6 prefixes are only carried in the
+   IPv6 unicast topology, so neighbors that do not run the same topology
+   stop seeing any IPv6 paths through this router. Before enabling the
+   topology here, make sure the routers along the intended IPv6 paths are
+   configured with matching topology settings.
 
 .. _isis-interface:
 
@@ -450,7 +539,7 @@ many received PDUs failed authentication (``failures``) or did not carry the
 kind expected (``type failures``).
 :clicmd:`show isis [vrf <NAME|all>] neighbor [detail] [SYSTEMID] [json]` gives the
 Key ID of each neighbor's last hello and
-:clicmd:`show isis [vrf <NAME|all>] database [detail] [LSPID] [json]` that of each
+:clicmd:`show isis [vrf <NAME|all>] database [{detail|level-1|level-2}] [LSPID] [json]` that of each
 LSP, which shows a key change reaching every router:
 
 ::
@@ -553,10 +642,10 @@ Showing ISIS information
    Show state and information of ISIS specified neighbor, or all neighbors if
    no system id is given with or without details.
 
-.. clicmd:: show isis [vrf <NAME|all>] database [detail] [LSPID] [json]
+.. clicmd:: show isis [vrf <NAME|all>] database [{detail|level-1|level-2}] [LSPID] [json]
 
-   Show the ISIS database globally, for a specific LSP id without or with
-   details.
+   Show the ISIS database globally, of a specific level, for a specific LSP id
+   without or with details.
 
 .. clicmd:: show isis [vrf <NAME|all>] topology [level-1|level-2] [algorithm [(128-255)]]
 
@@ -567,6 +656,15 @@ Showing ISIS information
 
    Show the ISIS routing table, as determined by the most recent SPF
    calculation.
+
+.. clicmd:: show isis [vrf <NAME|all>] spf-log [level-1|level-2] [json]
+
+   Show the last 100 SPF runs of each level, oldest first. For each run the
+   time it started, how long it waited after it was first asked for, how long
+   it took, and what asked for it (for example an LSP that was added or
+   changed, an adjacency change or a change of configuration) are shown.
+   Several requests made while a run is waiting for the SPF interval are
+   shown together, up to eight reasons for each run.
 
 .. clicmd:: show isis [vrf <NAME|all>] fast-reroute summary [level-1|level-2]
 
@@ -607,6 +705,15 @@ Traffic Engineering
    Export Traffic Engineering DataBase to other daemons through the ZAPI
    Opaque Link State messages.
 
+.. clicmd:: isis mpls-te link-identifiers
+
+   Advertise the Link Local/Remote Identifiers sub-TLV (:rfc:`5307`) on a
+   point-to-point interface, with ``mpls-te on``. The identifiers are the
+   Extended Local Circuit IDs exchanged by the Three-Way Handshake
+   (:rfc:`5303`); the remote one is 0 if the neighbor does not send it. They
+   identify the link in the Traffic Engineering Database, e.g. for a pathd
+   segment ``nai prefix A.B.C.D/M iface ID``. Disabled by default.
+
 .. clicmd:: show isis mpls-te interface
 
 .. clicmd:: show isis mpls-te interface INTERFACE
@@ -626,6 +733,12 @@ Traffic Engineering
 .. clicmd:: show isis [vrf <NAME|all>] mpls-te database subnet [A.B.C.D/M|X:X::X:X/M] [detail|json]
 
    Show Traffic Engineering Database
+
+   An edge without IPv4 or global IPv6 local address is identified by its
+   Link Local and Remote Identifiers, its advertising router and its IS-IS
+   topology. This topology is shown as ``MT`` and ``mt-id``, with the IS-IS
+   Multi-Topology ID of the Extended IS Reachability TLV (RFC 5120): 0 for
+   the standard topology (IPv4 unicast), 2 for the IPv6 unicast topology.
 
 .. seealso::
 

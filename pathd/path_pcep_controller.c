@@ -104,6 +104,7 @@ static void pcep_refine_path_event_cb(struct event *event);
 
 /* Internal Functions Called From Controller Thread */
 static void pcep_thread_finish_event_handler(struct event *event);
+static void pcep_thread_finish_cleanup_handler(struct event *event);
 
 /* Controller Thread Timer Handler */
 static int schedule_thread_timer(struct ctrl_state *ctrl_state, int pcc_id,
@@ -562,6 +563,16 @@ void pcep_thread_finish_event_handler(struct event *event)
 	 */
 	pcep_lib_finalize();
 
+	/* Keep the controller state alive until queued PCEPlib events have run. */
+	event_add_event(ctrl_state->self, pcep_thread_finish_cleanup_handler, (void *)fpt, 0, NULL);
+}
+
+static void pcep_thread_finish_cleanup_handler(struct event *event)
+{
+	struct frr_pthread *fpt = EVENT_ARG(event);
+	struct ctrl_state *ctrl_state = fpt->data;
+
+	assert(ctrl_state != NULL);
 	XFREE(MTYPE_PCEP, ctrl_state->pcc_opts);
 	XFREE(MTYPE_PCEP, ctrl_state);
 	fpt->data = NULL;
@@ -1183,7 +1194,7 @@ void remove_pcc_state(struct ctrl_state *ctrl_state,
 
 uint32_t backoff_delay(uint32_t max, uint32_t base, uint32_t retry_count)
 {
-	uint32_t a = MIN(max, base * (1 << retry_count));
+	uint32_t a = MIN((uint64_t)max, (uint64_t)base << MIN(retry_count, 32U));
 	uint64_t r = frr_weak_random(), m = RAND_MAX;
 	uint32_t b = (a / 2) + (r * (a / 2)) / m;
 	return b;

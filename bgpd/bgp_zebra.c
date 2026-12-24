@@ -556,8 +556,7 @@ static int bgp_interface_address_delete(ZAPI_CALLBACK_ARGS)
 
 			if (peer->nexthop.ifp == ifc->ifp &&
 			    !IN6_IS_ADDR_LINKLOCAL(&addr->u.prefix6) &&
-			    memcmp(&peer->nexthop.v6_global, &addr->u.prefix6, IPV6_MAX_BYTELEN) ==
-				    0) {
+			    IPV6_ADDR_CMP(&peer->nexthop.v6_global, &addr->u.prefix6) == 0) {
 				/*
 				 * When the global v6 address of the interface
 				 * is being deleted, Use link-local address as a
@@ -2707,9 +2706,14 @@ void bgp_zebra_instance_register(struct bgp *bgp)
 	/* Register for router-id, interfaces, redistributed routes. */
 	zclient_send_reg_requests(bgp_zclient, bgp->vrf_id);
 
-	/* For EVPN instance, register to learn about VNIs, if appropriate. */
-	if (bgp->advertise_all_vni)
+	/*
+	 * For EVPN instance, register to learn about VNIs, if appropriate,
+	 * and give the BUM handling of the VNIs it knows (zebra reconnects).
+	 */
+	if (bgp->advertise_all_vni) {
 		bgp_zebra_advertise_all_vni(bgp, 1);
+		bgp_evpn_flood_control_send_all(bgp);
+	}
 
 	bgp_nht_register_nexthops(bgp);
 
@@ -2734,6 +2738,9 @@ void bgp_zebra_instance_deregister(struct bgp *bgp)
 
 	if (BGP_DEBUG(zebra, ZEBRA))
 		zlog_debug("Deregistering %s", bgp->name_pretty);
+
+	if (!bm->terminating && bgp->present_zebra_gr_state == ZEBRA_GR_ENABLE)
+		bgp_zebra_send_capabilities(bgp, true);
 
 	/* For EVPN instance, unregister learning about VNIs, if appropriate. */
 	if (bgp->advertise_all_vni)
@@ -3206,7 +3213,8 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 	safi_t safi;
 	struct bgp_dest *dest BGP_DEST_AUTOUNLOCK = NULL;
 	struct bgp *bgp;
-	struct bgp_path_info *pi, *new_select;
+	struct bgp_path_info *pi, *new_select = NULL;
+	bool can_clear_fib_installed;
 	struct bgp_debug_vrf dv = {
 		.name = "Unknown",
 		.id = VRF_UNKNOWN,
@@ -3241,9 +3249,22 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 	frrtrace(3, frr_bgp, bgp_zebra_route_notify_owner, note, dest, &p);
 	if (bgp_debug_zebra(&p))
 		dv = bgp_dest_debug_vrf(dest);
+
+	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
+		if (CHECK_FLAG(pi->flags, BGP_PATH_SELECTED)) {
+			new_select = pi;
+			break;
+		}
+	}
+
+	/*
+	 * A notification for an old BGP path must not clear a redistributed
+	 * path's installed state.
+	 */
+	can_clear_fib_installed = !new_select || bgp_zebra_announce_eligible(new_select);
+
 	switch (note) {
 	case ZAPI_ROUTE_INSTALLED:
-		new_select = NULL;
 		/* Clear the flags so that route can be processed */
 		bgp_dest_decrement_gr_fib_install_pending_count(dest);
 		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALL_PENDING);
@@ -3251,11 +3272,6 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 		if (bgp_debug_zebra(&p))
 			zlog_debug("route (%s:%u:%u)%pBD : INSTALLED", dv.name, dv.id,
 				   dv.table_id, dest);
-		/* Find the best route */
-		for (pi = dest->info; pi; pi = pi->next) {
-			if (CHECK_FLAG(pi->flags, BGP_PATH_SELECTED))
-				new_select = pi;
-		}
 		/* Advertise the route.
 		 * Note: do NOT call bgp_aggregate_increment() here.
 		 * The increment already happened in bgp_update() before
@@ -3276,23 +3292,22 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 		 * so that route can be reinstalled when client sends
 		 * route add later
 		 */
-		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
+		if (can_clear_fib_installed)
+			UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
+
 		if (bgp_debug_zebra(&p))
 			zlog_debug("route (%s:%u:%u)%pBD: Removed from Fib", dv.name, dv.id,
 				   dv.table_id, dest);
 		break;
 	case ZAPI_ROUTE_FAIL_INSTALL:
-		new_select = NULL;
 		if (bgp_debug_zebra(&p))
 			zlog_debug("route: (%s:%u:%u)%pBD Failed to Install into Fib", dv.name,
 				   dv.id, dv.table_id, dest);
 		bgp_dest_decrement_gr_fib_install_pending_count(dest);
 		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALL_PENDING);
-		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
-		for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
-			if (CHECK_FLAG(pi->flags, BGP_PATH_SELECTED))
-				new_select = pi;
-		}
+		if (can_clear_fib_installed)
+			UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
+
 		if (new_select)
 			group_announce_route(bgp, afi, safi, dest, new_select);
 		/* Error will be logged by zebra module */
@@ -3301,14 +3316,11 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 		if (bgp_debug_zebra(&p))
 			zlog_debug("route: (%s:%u:%u)%pBD removed due to better admin won",
 				   dv.name, dv.id, dv.table_id, dest);
-		new_select = NULL;
 		bgp_dest_decrement_gr_fib_install_pending_count(dest);
 		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALL_PENDING);
-		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
-		for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
-			if (CHECK_FLAG(pi->flags, BGP_PATH_SELECTED))
-				new_select = pi;
-		}
+		if (can_clear_fib_installed)
+			UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
+
 		if (new_select)
 			group_announce_route(bgp, afi, safi, dest, new_select);
 		/* Note: do NOT call bgp_aggregate_decrement() here.  The BGP
@@ -3534,6 +3546,26 @@ void bgp_zebra_process_remote_routes_for_l2vni(struct event *e)
 				     20, &bm->t_bgp_zebra_l2_vni);
 }
 
+/*
+ * The instance an EVPN message from zebra for vrf_id is meant for: none
+ * when there is no instance, or when it is a hidden instance ("no router
+ * bgp" with a non-empty MPLS-VPN RIB). bgp_delete() dropped the EVPN state
+ * of the hidden instance and told zebra to stop advertising for it, but
+ * bgp_zebra_instance_deregister() is skipped for a hidden instance and the
+ * VRF lookup still resolves to it: zebra keeps delivering the ES and ES-EVI
+ * deletes that answer the disable, ES oper changes and whatever the default
+ * VRF produces while hidden. Ignore all of it; zebra replays the VNIs, ESs
+ * and L3VNIs once advertise-all-vni is configured again.
+ */
+static struct bgp *bgp_zebra_evpn_instance(vrf_id_t vrf_id)
+{
+	struct bgp *bgp = bgp_lookup_by_vrf_id(vrf_id);
+
+	if (!bgp || IS_BGP_INSTANCE_HIDDEN(bgp))
+		return NULL;
+	return bgp;
+}
+
 static int bgp_zebra_process_local_es_add(ZAPI_CALLBACK_ARGS)
 {
 	esi_t esi;
@@ -3545,7 +3577,7 @@ static int bgp_zebra_process_local_es_add(ZAPI_CALLBACK_ARGS)
 	uint8_t bypass;
 	uint16_t df_pref;
 
-	bgp = bgp_lookup_by_vrf_id(vrf_id);
+	bgp = bgp_zebra_evpn_instance(vrf_id);
 	if (!bgp)
 		return 0;
 
@@ -3582,7 +3614,7 @@ static int bgp_zebra_process_local_es_del(ZAPI_CALLBACK_ARGS)
 	char buf[ESI_STR_LEN];
 
 	memset(&esi, 0, sizeof(esi_t));
-	bgp = bgp_lookup_by_vrf_id(vrf_id);
+	bgp = bgp_zebra_evpn_instance(vrf_id);
 	if (!bgp)
 		return 0;
 
@@ -3608,7 +3640,7 @@ static int bgp_zebra_process_local_es_evi(ZAPI_CALLBACK_ARGS)
 	struct stream *s;
 	char buf[ESI_STR_LEN];
 
-	bgp = bgp_lookup_by_vrf_id(vrf_id);
+	bgp = bgp_zebra_evpn_instance(vrf_id);
 	if (!bgp)
 		return 0;
 
@@ -3643,6 +3675,14 @@ static int bgp_zebra_process_local_l3vni(ZAPI_CALLBACK_ARGS)
 	struct stream *s;
 	ifindex_t svi_ifindex;
 	bool is_anycast_mac = false;
+	struct bgp *bgp;
+
+	/* bgp_evpn_local_l3vni_add() creates the VRF instance when there is
+	 * none yet, so only a hidden instance is turned away here.
+	 */
+	bgp = bgp_lookup_by_vrf_id(vrf_id);
+	if (bgp && IS_BGP_INSTANCE_HIDDEN(bgp))
+		return 0;
 
 	memset(&svi_rmac, 0, sizeof(svi_rmac));
 	memset(&originator_ip, 0, sizeof(originator_ip));
@@ -3708,7 +3748,7 @@ static int bgp_zebra_process_local_vni(ZAPI_CALLBACK_ARGS)
 		stream_get(&svi_ifindex, s, sizeof(ifindex_t));
 	}
 
-	bgp = bgp_lookup_by_vrf_id(vrf_id);
+	bgp = bgp_zebra_evpn_instance(vrf_id);
 	if (!bgp)
 		return 0;
 
@@ -3787,7 +3827,7 @@ static int bgp_zebra_process_local_macip(ZAPI_CALLBACK_ARGS)
 		memset(&esi, 0, sizeof(esi_t));
 	}
 
-	bgp = bgp_lookup_by_vrf_id(vrf_id);
+	bgp = bgp_zebra_evpn_instance(vrf_id);
 	if (!bgp)
 		return 0;
 
@@ -3822,7 +3862,7 @@ static int bgp_zebra_process_local_ip_prefix(ZAPI_CALLBACK_ARGS)
 	s = zclient->ibuf;
 	stream_get(&p, s, sizeof(struct prefix));
 
-	bgp_vrf = bgp_lookup_by_vrf_id(vrf_id);
+	bgp_vrf = bgp_zebra_evpn_instance(vrf_id);
 	if (!bgp_vrf)
 		return 0;
 
@@ -4994,8 +5034,7 @@ void bgp_zebra_announce_default(struct bgp *bgp, struct nexthop *nh,
 	if (afi == AFI_IP && nh->gate.ipv4.s_addr != INADDR_ANY) {
 		api_nh->gate.ipv4 = nh->gate.ipv4;
 		api_nh->type = NEXTHOP_TYPE_IPV4;
-	} else if (afi == AFI_IP6 && memcmp(&nh->gate.ipv6, &in6addr_any,
-					    sizeof(struct in6_addr))) {
+	} else if (afi == AFI_IP6 && IPV6_ADDR_CMP(&nh->gate.ipv6, &in6addr_any)) {
 		memcpy(&api_nh->gate.ipv6, &nh->gate.ipv6,
 		       sizeof(struct in6_addr));
 		api_nh->type = NEXTHOP_TYPE_IPV6;

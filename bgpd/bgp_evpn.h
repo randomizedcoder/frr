@@ -201,6 +201,7 @@ extern int bgp_evpn_local_l3vni_add(vni_t vni, vrf_id_t vrf_id,
 				    struct ipaddr *originator_ip, int filter,
 				    ifindex_t svi_ifindex, bool is_anycast_mac);
 extern int bgp_evpn_local_l3vni_del(vni_t vni, vrf_id_t vrf_id);
+extern void bgp_evpn_local_l3vni_del_all(struct bgp *bgp_evpn);
 extern void bgp_evpn_instance_down(struct bgp *bgp);
 extern int bgp_evpn_local_vni_del(struct bgp *bgp, vni_t vni);
 extern int bgp_evpn_local_vni_add(struct bgp *bgp, vni_t vni,
@@ -209,6 +210,7 @@ extern int bgp_evpn_local_vni_add(struct bgp *bgp, vni_t vni,
 				  struct in_addr mcast_grp,
 				  ifindex_t svi_ifindex);
 extern void bgp_evpn_flood_control_change(struct bgp *bgp);
+extern void bgp_evpn_flood_control_send_all(struct bgp *bgp);
 extern void bgp_evpn_cleanup_on_disable(struct bgp *bgp);
 extern void bgp_evpn_cleanup_per_vni_routes(struct bgp *bgp);
 extern void bgp_evpn_cleanup(struct bgp *bgp);
@@ -236,6 +238,21 @@ extern bool is_route_injectable_into_evpn(struct bgp *bgp_vrf, afi_t afi, safi_t
 					  struct bgp_path_info *pi);
 extern bool is_route_injectable_into_evpn_non_supp(struct bgp *bgp_vrf, afi_t afi, safi_t safi,
 						   struct bgp_path_info *pi);
+extern bool bgp_evpn_path_is_reoriginable(const struct bgp_path_info *pi);
+extern bool bgp_evpn_reoriginate_vpn_active(struct bgp *bgp_vrf, afi_t afi);
+extern void bgp_evpn_reoriginate_vpn_route(struct bgp *bgp_vrf, afi_t afi, struct bgp_dest *dest,
+					   struct bgp_path_info *new_select,
+					   struct bgp_path_info *old_select);
+extern void bgp_evpn_reoriginate_vpn_routes(struct bgp *bgp_vrf, afi_t afi, bool withdraw);
+extern void bgp_evpn_reoriginate_vpn_routes_all(afi_t afi, bool withdraw);
+extern void bgp_evpn_reoriginate_vpn_routes_refresh(afi_t afi);
+extern bool bgp_evpn_reoriginate_vpn_configured(afi_t afi);
+extern bool bgp_evpn_path_is_imported_from_evpn_vpn(const struct bgp_path_info *pi);
+extern bool bgp_evpn_reoriginate_evpn_active(struct bgp *bgp_vrf, afi_t afi);
+extern void bgp_evpn_withdraw_reoriginated_type5_routes(struct bgp *bgp_vrf, afi_t afi);
+extern bool bgp_evpn_vxlan_reoriginate_disabled(struct bgp *bgp_vrf, afi_t afi,
+						const struct bgp_path_info *pi);
+extern void bgp_evpn_vxlan_reoriginate_vpn_routes(struct bgp *bgp_vrf, afi_t afi, bool withdraw);
 extern void bgp_aggr_supp_withdraw_from_evpn(struct bgp *bgp, afi_t afi,
 					     safi_t safi);
 

@@ -41,6 +41,7 @@
 #include "bgpd/bgp_route.h"
 #include "bgpd/bgp_filter.h"
 #include "bgpd/bgp_io.h"
+#include "bgpd/bgp_conditional_adv.h"
 #include "bgpd/bgp_trace.h"
 
 /********************
@@ -204,7 +205,7 @@ static void conf_copy(struct peer *dst, struct peer *src, afi_t afi,
 		ADVERTISE_MAP_NAME(dstfilter) = XSTRDUP(
 			MTYPE_BGP_FILTER_NAME, ADVERTISE_MAP_NAME(srcfilter));
 		ADVERTISE_MAP(dstfilter) = ADVERTISE_MAP(srcfilter);
-		ADVERTISE_CONDITION(dstfilter) = ADVERTISE_CONDITION(srcfilter);
+		IS_EXIST_MAP(dstfilter) = IS_EXIST_MAP(srcfilter);
 	}
 
 	if (CONDITION_MAP_NAME(srcfilter)) {
@@ -212,8 +213,6 @@ static void conf_copy(struct peer *dst, struct peer *src, afi_t afi,
 			MTYPE_BGP_FILTER_NAME, CONDITION_MAP_NAME(srcfilter));
 		CONDITION_MAP(dstfilter) = CONDITION_MAP(srcfilter);
 	}
-
-	dstfilter->advmap.update_type = srcfilter->advmap.update_type;
 }
 
 /**
@@ -285,6 +284,13 @@ static void *updgrp_hash_alloc(void *p)
 	updgrp->conf->connection = XCALLOC(MTYPE_BGP_PEER_CONNECTION,
 					   sizeof(struct peer_connection));
 	conf_copy(updgrp->conf, in->conf, in->afi, in->safi);
+
+	/* condition_evaluated is run-time state; explicitly reset it so
+	 * update_group_create() can detect this as a new group and trigger
+	 * an immediate cmap evaluation.
+	 */
+	updgrp->conf->filter[in->afi][in->safi].advmap.condition_evaluated = false;
+
 	return updgrp;
 }
 
@@ -418,8 +424,11 @@ static unsigned int updgrp_hash_key_make(const void *p)
 					strlen(filter->advmap.aname), SEED1),
 				  key);
 
-	if (filter->advmap.update_type)
-		key = jhash_1word(filter->advmap.update_type, key);
+	if (filter->advmap.cname)
+		key = jhash_1word(jhash(filter->advmap.cname, strlen(filter->advmap.cname), SEED1),
+				  key);
+
+	key = jhash_1word(filter->advmap.is_exist_map, key);
 
 	if (peer->default_rmap[afi][safi].name)
 		key = jhash_1word(
@@ -510,24 +519,14 @@ static unsigned int updgrp_hash_key_make(const void *p)
 			peer->group ? peer->group->name : "(NONE)",
 			ROUTE_MAP_OUT_NAME(filter) ? ROUTE_MAP_OUT_NAME(filter)
 						   : "(NONE)");
-		zlog_debug(
-			"%pBP Update Group Hash: dlist out: %s plist out: %s aslist out: %s usmap out: %s advmap: %s %d",
-			peer,
-			DISTRIBUTE_OUT_NAME(filter)
-				? DISTRIBUTE_OUT_NAME(filter)
-				: "(NONE)",
-			PREFIX_LIST_OUT_NAME(filter)
-				? PREFIX_LIST_OUT_NAME(filter)
-				: "(NONE)",
-			FILTER_LIST_OUT_NAME(filter)
-				? FILTER_LIST_OUT_NAME(filter)
-				: "(NONE)",
-			UNSUPPRESS_MAP_NAME(filter)
-				? UNSUPPRESS_MAP_NAME(filter)
-				: "(NONE)",
-			ADVERTISE_MAP_NAME(filter) ? ADVERTISE_MAP_NAME(filter)
-						   : "(NONE)",
-			filter->advmap.update_type);
+		zlog_debug("%pBP Update Group Hash: dlist out: %s plist out: %s aslist out: %s usmap out: %s advmap: %s %d",
+			   peer,
+			   DISTRIBUTE_OUT_NAME(filter) ? DISTRIBUTE_OUT_NAME(filter) : "(NONE)",
+			   PREFIX_LIST_OUT_NAME(filter) ? PREFIX_LIST_OUT_NAME(filter) : "(NONE)",
+			   FILTER_LIST_OUT_NAME(filter) ? FILTER_LIST_OUT_NAME(filter) : "(NONE)",
+			   UNSUPPRESS_MAP_NAME(filter) ? UNSUPPRESS_MAP_NAME(filter) : "(NONE)",
+			   ADVERTISE_MAP_NAME(filter) ? ADVERTISE_MAP_NAME(filter) : "(NONE)",
+			   filter->advmap.condition_met);
 		zlog_debug(
 			"%pBP Update Group Hash: default rmap: %s shared network and afi active network: %d",
 			peer,
@@ -678,7 +677,13 @@ static bool updgrp_hash_cmp(const void *p1, const void *p2)
 		&& strcmp(fl1->advmap.aname, fl2->advmap.aname)))
 		return false;
 
-	if (fl1->advmap.update_type != fl2->advmap.update_type)
+	if ((fl1->advmap.cname && !fl2->advmap.cname) ||
+	    (!fl1->advmap.cname && fl2->advmap.cname) ||
+	    (fl1->advmap.cname && fl2->advmap.cname &&
+	     strcmp(fl1->advmap.cname, fl2->advmap.cname)))
+		return false;
+
+	if (fl1->advmap.is_exist_map != fl2->advmap.is_exist_map)
 		return false;
 
 	if ((pe1->default_rmap[afi][safi].name
@@ -816,6 +821,30 @@ static int update_group_show_walkcb(struct update_group *updgrp, void *arg)
 		else
 			vty_out(vty, "  Outgoing route map: %s\n",
 				filter->map[RMAP_OUT].name);
+	}
+
+	if (filter->advmap.aname) {
+		if (ctx->uj) {
+			json_object *json_advmap = json_object_new_object();
+
+			json_object_string_add(json_advmap, "advertiseMap", filter->advmap.aname);
+			json_object_string_add(json_advmap, "conditionMap",
+					       filter->advmap.cname ? filter->advmap.cname
+								    : "(none)");
+			json_object_string_add(json_advmap, "condition",
+					       filter->advmap.is_exist_map ? "exist-map"
+									   : "non-exist-map");
+			json_object_string_add(json_advmap, "status",
+					       filter->advmap.condition_met ? "advertise"
+									    : "withdraw");
+			json_object_object_add(json_updgrp, "advertiseMap", json_advmap);
+		} else {
+			vty_out(vty, "  Advertise-map %s, %s %s, status: %s\n",
+				filter->advmap.aname,
+				filter->advmap.is_exist_map ? "exist-map" : "non-exist-map",
+				filter->advmap.cname ? filter->advmap.cname : "(none)",
+				filter->advmap.condition_met ? "advertise" : "withdraw");
+		}
 	}
 
 	if (ctx->uj)
@@ -1118,6 +1147,17 @@ static struct update_group *update_group_create(struct peer_af *paf)
 
 	UPDGRP_GLOBAL_STAT(updgrp, updgrps_created) += 1;
 
+	/* For a newly created group, condition_evaluated is explicitly set to
+	 * false in updgrp_hash_alloc().  For an existing group returned by
+	 * hash_get(), it is already true.  Evaluate immediately for new groups
+	 * so condition_met is correct when the first peer joins.  Skip during
+	 * the update-delay period -- bgp_update_delay_end() evaluates all
+	 * groups at once to avoid a cmap table walk per group at boot time.
+	 */
+	if (!updgrp->conf->filter[paf->afi][paf->safi].advmap.condition_evaluated &&
+	    (!updgrp->bgp->v_update_delay || updgrp->bgp->update_delay_over))
+		bgp_evaluate_condition_map(updgrp);
+
 	conf_release(&tmp_conf, paf->afi, paf->safi);
 	return updgrp;
 }
@@ -1213,9 +1253,6 @@ static void update_subgroup_delete(struct update_subgroup *subgrp)
 
 	update_group_remove_subgroup(subgrp->update_group, subgrp);
 
-	if (subgrp->default_originate_attr)
-		bgp_attr_unintern(&subgrp->default_originate_attr);
-
 	XFREE(MTYPE_BGP_UPD_SUBGRP, subgrp);
 }
 
@@ -1226,15 +1263,6 @@ void update_subgroup_inherit_info(struct update_subgroup *to,
 		return;
 
 	to->sflags = from->sflags;
-
-	/*
-	 * Copy default_originate_attr - this is the sentinel that tracks
-	 * whether the synthesized default has been sent.  Needs to be
-	 * copied so withdraw logic works correctly for the split peer.
-	 * The attr is interned, so increment its refcnt.
-	 */
-	if (from->default_originate_attr)
-		to->default_originate_attr = bgp_attr_intern(from->default_originate_attr);
 }
 
 /*
@@ -1375,15 +1403,13 @@ static struct update_subgroup *update_subgroup_find(struct update_group *updgrp,
 
 	UPDGRP_FOREACH_SUBGRP (updgrp, subgrp) {
 		/*
-		 * Skip subgroups that have already processed routes or
-		 * originated a default.  A new peer must join a "fresh"
-		 * subgroup because:
-		 *   - version != 0 means routes were already announced
-		 *   - default_originate_attr != NULL means the default
-		 *     route UPDATE was sent directly (not queued), so a
-		 *     peer joining this subgroup won't receive it
+		 * Skip subgroups that have already announced routes or that
+		 * have an active synthesized default-originate.  The
+		 * default-originate is timer-driven and does not always follow
+		 * the regular update flow, so a new peer must join a fresh
+		 * subgroup to receive an immediate, current evaluation.
 		 */
-		if (subgrp->version != version || subgrp->default_originate_attr)
+		if (subgrp->version != version || bgp_default_originate_adj_attr(subgrp))
 			continue;
 
 		/*
@@ -1491,16 +1517,12 @@ static int update_subgroup_can_merge_into(struct update_subgroup *subgrp,
 		return 0;
 
 	/*
-	 * Both must have the same default-originate state to be merged.
-	 * Since attrs are interned, pointer equality means identical
-	 * attributes.  This allows merging when:
-	 *   - Both are NULL (neither has sent the default)
-	 *   - Both point to the same interned attr (sent identical default)
-	 * And blocks merging when:
-	 *   - One is NULL, other isn't (different send state)
-	 *   - Different non-NULL pointers (different attributes advertised)
+	 * Both subgroups must have an identical default-originate adj-out
+	 * state.  Compare interned attr pointers from each subgroup's adj-out
+	 * entry for the synthetic default: pointer equality means the same
+	 * attributes were advertised (or neither has sent the default).
 	 */
-	if (subgrp->default_originate_attr != target->default_originate_attr)
+	if (bgp_default_originate_adj_attr(subgrp) != bgp_default_originate_adj_attr(target))
 		return 0;
 
 	if (subgrp->adj_count != target->adj_count)
@@ -1819,6 +1841,17 @@ static int updgrp_route_map_update(struct update_group *updgrp,
 		changed = 1;
 	}
 
+	if (ADVERTISE_MAP_NAME(filter) && (strcmp(name, ADVERTISE_MAP_NAME(filter)) == 0)) {
+		ADVERTISE_MAP(filter) = route_map_lookup_by_name(name);
+		changed = 1;
+	}
+
+	if (CONDITION_MAP_NAME(filter) && (strcmp(name, CONDITION_MAP_NAME(filter)) == 0)) {
+		CONDITION_MAP(filter) = route_map_lookup_by_name(name);
+		bgp_conditional_adv_trigger(UPDGRP_INST(updgrp));
+		changed = 1;
+	}
+
 	/* process default-originate route-map */
 	if (peer->default_rmap[afi][safi].name
 	    && (strcmp(name, peer->default_rmap[afi][safi].name) == 0)) {
@@ -1926,6 +1959,40 @@ static int updgrp_policy_update_walkcb(struct update_group *updgrp, void *arg)
 	return UPDWALK_CONTINUE;
 }
 
+/*
+ * Walk callback to evaluate the condition-map for an update group.
+ * If condition_met changed, trigger a soft-out for all subgroups.
+ */
+static int updgrp_evaluate_condition_map_walkcb(struct update_group *updgrp, void *arg)
+{
+	bool changed;
+	struct update_subgroup *subgrp;
+	struct updwalk_context *ctx = arg;
+
+	if (!updgrp || !ctx)
+		return UPDWALK_CONTINUE;
+
+	changed = bgp_evaluate_condition_map(updgrp);
+	if (changed && ctx->policy_route_update)
+		UPDGRP_FOREACH_SUBGRP (updgrp, subgrp)
+			subgroup_announce_route(subgrp);
+
+	return UPDWALK_CONTINUE;
+}
+
+void update_group_evaluate_condition_map(struct bgp *bgp, bool route_update)
+{
+	struct updwalk_context ctx;
+
+	if ((bgp->v_update_delay != 0) && !bgp->update_delay_over)
+		return;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.policy_route_update = route_update;
+
+	update_group_walk(bgp, updgrp_evaluate_condition_map_walkcb, &ctx);
+}
+
 static int update_group_walkcb(struct hash_bucket *bucket, void *arg)
 {
 	struct update_group *updgrp = bucket->data;
@@ -1974,6 +2041,13 @@ void update_group_policy_update(struct bgp *bgp, enum bgp_policy_type ptype,
  *
  * Ensure that the given peer is in a subgroup of its own in the
  * specified update group.
+ *
+ * For conditional advertisement, condition_met and condition_evaluated
+ * are properties of the update-group representative peer (updgrp->conf).
+ * When splitting within the same update-group, they remain intact.
+ * When moving to a different update-group, condition_evaluated is reset
+ * to false in updgrp_hash_alloc() for a newly created group, triggering
+ * a fresh cmap evaluation on the next timer tick.
  */
 void update_subgroup_split_peer(struct peer_af *paf,
 				struct update_group *updgrp)

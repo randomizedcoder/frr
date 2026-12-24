@@ -5,12 +5,20 @@
         {
           "lsps":[
             {
+              "routerCapability":{
+                "srv6Capabilities":{
+                  "flags":"0x0",
+                  "flagO":false
+                }
+              },
               "srv6Locator":{
                 "prefix":"fc00:0:1::/48",
                 "subtlvs":{
                   "srv6EndSid":{
                     "sidValue":"fc00:0:1::",
                     "endpointBehavior":"uN PSP",
+                    "endpointBehaviorCode":44,
+                    "flags":"0x0",
                     "subsubtlvs":{
                       "srv6SidStructure":{
                         "locBlockLen":32,
@@ -27,6 +35,8 @@
                   "srv6LanEndxSID":[
                     {
                       "behavior":"uA",
+                      "behaviorCode":52,
+                      "flags":"0x0",
                       "srv6SidStructure":{
                         "locBlockLen":32,
                         "locNodeLen":16,
