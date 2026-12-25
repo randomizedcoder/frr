@@ -602,6 +602,67 @@ static bool run_protocol_case(const struct protocol_case *tc)
 		ok = false;
 	return ok;
 }
+
+struct port_case {
+	const char *description;
+	enum rule protocol;
+	enum { PORT_SRC, PORT_DST } direction;
+	bool upper_bound;
+};
+
+static const struct port_case port_cases[] = {
+	{ "withdraw TCP source port 443", RULE_TCP, PORT_SRC },
+	{ "withdraw TCP source port up to 443", RULE_TCP, PORT_SRC, .upper_bound = true },
+	{ "withdraw TCP destination port 443", RULE_TCP, PORT_DST },
+	{ "withdraw TCP destination port up to 443", RULE_TCP, PORT_DST, .upper_bound = true },
+	{ "withdraw source port 443 without a protocol", RULE_ANY, PORT_SRC },
+	{ "withdraw source port up to 443 without a protocol", RULE_ANY, PORT_SRC,
+	  .upper_bound = true },
+	{ "withdraw destination port 443 without a protocol", RULE_ANY, PORT_DST },
+	{ "withdraw destination port up to 443 without a protocol", RULE_ANY, PORT_DST,
+	  .upper_bound = true },
+};
+
+static bool run_port_case(const struct port_case *tc)
+{
+	static struct bgp bgp;
+	struct bgp_path_info path = {};
+	struct bgp_pbr_entry_main api = {
+		.match_protocol_num = tc->protocol != RULE_ANY,
+		.protocol = { EQ(rule2proto[tc->protocol]) },
+	};
+	struct bgp_pbr_match_val port = EQ(443);
+	bool installed[RULE_COUNT] = {};
+	size_t hashes = hash_allocs();
+	bool ok;
+
+	if (tc->upper_bound)
+		port.compare_operator |= OPERATOR_COMPARE_LESS_THAN;
+	if (tc->direction == PORT_SRC) {
+		api.match_src_port_num = 1;
+		api.src_port[0] = port;
+	} else {
+		api.match_dst_port_num = 1;
+		api.dst_port[0] = port;
+	}
+	if (!prepare_drop_rule(&api)) {
+		printf("    rule rejected\n");
+		return false;
+	}
+
+	installed[tc->protocol] = true;
+	bgp_pbr_init(&bgp);
+	bgp_pbr_handle_entry(&bgp, &path, &api, true);
+	ok = check_rules(&bgp, "after install", installed);
+	bgp_pbr_handle_entry(&bgp, &path, &api, false);
+	installed[tc->protocol] = false;
+	if (!check_rules(&bgp, "after withdrawal", installed))
+		ok = false;
+	bgp_pbr_cleanup(&bgp);
+	if (!check_hash_allocs(hashes))
+		ok = false;
+	return ok;
+}
 #undef EQ
 
 static bool run_icmp_case(const struct icmp_case *tc)
@@ -746,7 +807,18 @@ int main(int argc, char **argv)
 			failures++;
 	}
 
+	for (size_t i = 0; i < array_size(port_cases); i++) {
+		const struct port_case *tc = &port_cases[i];
+		bool ok = run_port_case(tc);
+
+		printf("[%-8s] %s ... %s\n", kind2str[tc->upper_bound ? BOUNDARY : POSITIVE],
+		       tc->description, ok ? "OK" : "failed");
+		if (!ok)
+			failures++;
+	}
+
 	printf("\n%d of %zu cases failed\n", failures,
-	       array_size(tcases) + array_size(icmp_cases) + array_size(protocol_cases));
+	       array_size(tcases) + array_size(icmp_cases) + array_size(protocol_cases) +
+		       array_size(port_cases));
 	return failures ? 1 : 0;
 }
