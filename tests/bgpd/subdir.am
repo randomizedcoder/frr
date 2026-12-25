@@ -39,7 +39,7 @@ endif
 tests_bgpd_test_bestpath_CFLAGS = $(TESTS_CFLAGS)
 tests_bgpd_test_bestpath_CPPFLAGS = $(TESTS_CPPFLAGS)
 tests_bgpd_test_bestpath_LDADD = $(BGP_TEST_LDADD)
-tests_bgpd_test_bestpath_SOURCES = tests/bgpd/test_bestpath.c
+tests_bgpd_test_bestpath_SOURCES = tests/bgpd/test_bestpath.c tests/helpers/c/prng.c
 EXTRA_DIST += tests/bgpd/test_bestpath.py
 
 
