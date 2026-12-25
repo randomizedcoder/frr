@@ -344,6 +344,7 @@ struct icmp_case {
 	struct bgp_pbr_entry_main rule;
 	struct icmp_entry expected[array_size(entries)];
 	size_t count;
+	bool rejected;
 };
 
 #define EQ(v)                                                                                     \
@@ -408,6 +409,19 @@ static const struct icmp_case icmp_cases[] = {
 		    .icmp_code = { EQ(0) } },
 	  .expected = { { .type = 3, .code = 0 }, { .type = 11, .code = 0 } },
 	  .count = 2 },
+	{ .description = "ICMP type range with a code list is rejected",
+	  .kind = NEGATIVE,
+	  .rejected = true,
+	  .rule = { .match_icmp_type_num = 2,
+		    .icmp_type = { { .value = 3,
+				     .compare_operator = OPERATOR_COMPARE_GREATER_THAN |
+							 OPERATOR_COMPARE_EQUAL_TO },
+				   { .value = 5,
+				     .compare_operator = OPERATOR_COMPARE_LESS_THAN |
+							 OPERATOR_COMPARE_EQUAL_TO,
+				     .unary_operator = OPERATOR_UNARY_AND } },
+		    .match_icmp_code_num = 2,
+		    .icmp_code = { EQ(1), EQ(2) } } },
 };
 
 static bool prepare_drop_rule(struct bgp_pbr_entry_main *api)
@@ -469,10 +483,12 @@ static bool run_icmp_case(const struct icmp_case *tc)
 	struct bgp_pbr_entry_main api = tc->rule;
 	unsigned long leftover;
 
-	if (!prepare_drop_rule(&api)) {
-		printf("    rule rejected\n");
+	if (prepare_drop_rule(&api) == tc->rejected) {
+		printf("    rule %s\n", tc->rejected ? "accepted" : "rejected");
 		return false;
 	}
+	if (tc->rejected)
+		return true;
 
 	nentries = 0;
 	bgp_pbr_init(&bgp);
