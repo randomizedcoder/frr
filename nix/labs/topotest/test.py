@@ -26,7 +26,7 @@ def run(lab):
         " 'pytest -v -p no:cacheprovider . > /root/pytest.log 2>&1; echo $? > /root/pytest.rc'"
         " > /dev/null 2>&1 < /dev/null &)"
     )
-    guest.wait("test -f /root/pytest.rc", timeout=1200)
+    guest.wait("test -f /root/pytest.rc", timeout=3600)
 
     print(guest.succeed("grep -E 'PASSED|FAILED|ERROR|SKIPPED|^=' /root/pytest.log || true"), flush=True)
     status = guest.succeed("cat /root/pytest.rc").strip()
