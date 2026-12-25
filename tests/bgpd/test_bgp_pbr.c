@@ -605,59 +605,87 @@ static bool run_protocol_case(const struct protocol_case *tc)
 
 struct port_case {
 	const char *description;
+	enum kind kind;
 	enum rule protocol;
-	enum { PORT_SRC, PORT_DST } direction;
-	bool upper_bound;
+	struct bgp_pbr_match_val src[2];
+	uint8_t nsrc;
+	struct bgp_pbr_match_val dst[2];
+	uint8_t ndst;
+	bool udp_twin; /* the same ports for UDP stay installed */
 };
 
+#define LE(v)                                                                                     \
+	{ .value = (v),                                                                           \
+	  .compare_operator = OPERATOR_COMPARE_LESS_THAN | OPERATOR_COMPARE_EQUAL_TO }
+#define LT(v) { .value = (v), .compare_operator = OPERATOR_COMPARE_LESS_THAN }
+#define GE(v)                                                                                     \
+	{ .value = (v),                                                                           \
+	  .compare_operator = OPERATOR_COMPARE_GREATER_THAN | OPERATOR_COMPARE_EQUAL_TO }
+
 static const struct port_case port_cases[] = {
-	{ "withdraw TCP source port 443", RULE_TCP, PORT_SRC },
-	{ "withdraw TCP source port up to 443", RULE_TCP, PORT_SRC, .upper_bound = true },
-	{ "withdraw TCP destination port 443", RULE_TCP, PORT_DST },
-	{ "withdraw TCP destination port up to 443", RULE_TCP, PORT_DST, .upper_bound = true },
-	{ "withdraw source port 443 without a protocol", RULE_ANY, PORT_SRC },
-	{ "withdraw source port up to 443 without a protocol", RULE_ANY, PORT_SRC,
-	  .upper_bound = true },
-	{ "withdraw destination port 443 without a protocol", RULE_ANY, PORT_DST },
-	{ "withdraw destination port up to 443 without a protocol", RULE_ANY, PORT_DST,
-	  .upper_bound = true },
+	{ "withdraw TCP source port 443", POSITIVE, RULE_TCP, .src = { EQ(443) }, .nsrc = 1 },
+	{ "withdraw TCP source port up to 443", BOUNDARY, RULE_TCP, .src = { LE(443) }, .nsrc = 1 },
+	{ "withdraw TCP destination port 443", POSITIVE, RULE_TCP, .dst = { EQ(443) }, .ndst = 1 },
+	{ "withdraw TCP destination port up to 443", BOUNDARY, RULE_TCP, .dst = { LE(443) },
+	  .ndst = 1 },
+	{ "withdraw source port 443 without a protocol", POSITIVE, RULE_ANY, .src = { EQ(443) },
+	  .nsrc = 1 },
+	{ "withdraw source port up to 443 without a protocol", BOUNDARY, RULE_ANY,
+	  .src = { LE(443) }, .nsrc = 1 },
+	{ "withdraw destination port 443 without a protocol", POSITIVE, RULE_ANY,
+	  .dst = { EQ(443) }, .ndst = 1 },
+	{ "withdraw destination port up to 443 without a protocol", BOUNDARY, RULE_ANY,
+	  .dst = { LE(443) }, .ndst = 1 },
+	{ "withdraw TCP destination ports 80 to 443", POSITIVE, RULE_TCP,
+	  .dst = { GE(80), LE(443) }, .ndst = 2 },
+	{ "withdraw TCP destination ports from 443", BOUNDARY, RULE_TCP, .dst = { GE(443) },
+	  .ndst = 1 },
+	{ "withdraw TCP destination ports below 444", BOUNDARY, RULE_TCP, .dst = { LT(444) },
+	  .ndst = 1 },
+	{ "withdraw TCP source port up to 443 with destination port 80", CORNER, RULE_TCP,
+	  .src = { LE(443) }, .nsrc = 1, .dst = { EQ(80) }, .ndst = 1 },
+	{ "withdrawing TCP ports up to 443 leaves UDP ports up to 443", NEGATIVE, RULE_TCP,
+	  .dst = { LE(443) }, .ndst = 1, .udp_twin = true },
 };
+#undef LE
+#undef LT
+#undef GE
 
 static bool run_port_case(const struct port_case *tc)
 {
 	static struct bgp bgp;
-	struct bgp_path_info path = {};
-	struct bgp_pbr_entry_main api = {
-		.match_protocol_num = tc->protocol != RULE_ANY,
-		.protocol = { EQ(rule2proto[tc->protocol]) },
-	};
-	struct bgp_pbr_match_val port = EQ(443);
+	const enum rule rules[] = { tc->protocol, RULE_UDP };
+	size_t nrules = tc->udp_twin ? 2 : 1;
+	struct bgp_path_info path[2] = {};
+	struct bgp_pbr_entry_main api[2] = {};
 	bool installed[RULE_COUNT] = {};
 	size_t hashes = hash_allocs();
 	bool ok;
 
-	if (tc->upper_bound)
-		port.compare_operator |= OPERATOR_COMPARE_LESS_THAN;
-	if (tc->direction == PORT_SRC) {
-		api.match_src_port_num = 1;
-		api.src_port[0] = port;
-	} else {
-		api.match_dst_port_num = 1;
-		api.dst_port[0] = port;
-	}
-	if (!prepare_drop_rule(&api)) {
-		printf("    rule rejected\n");
-		return false;
+	for (size_t i = 0; i < nrules; i++) {
+		api[i].match_protocol_num = rules[i] != RULE_ANY;
+		api[i].protocol[0] = (struct bgp_pbr_match_val)EQ(rule2proto[rules[i]]);
+		api[i].match_src_port_num = tc->nsrc;
+		memcpy(api[i].src_port, tc->src, sizeof(tc->src));
+		api[i].match_dst_port_num = tc->ndst;
+		memcpy(api[i].dst_port, tc->dst, sizeof(tc->dst));
+		if (!prepare_drop_rule(&api[i])) {
+			printf("    rule rejected\n");
+			return false;
+		}
+		installed[rules[i]] = true;
 	}
 
-	installed[tc->protocol] = true;
 	bgp_pbr_init(&bgp);
-	bgp_pbr_handle_entry(&bgp, &path, &api, true);
+	for (size_t i = 0; i < nrules; i++)
+		bgp_pbr_handle_entry(&bgp, &path[i], &api[i], true);
 	ok = check_rules(&bgp, "after install", installed);
-	bgp_pbr_handle_entry(&bgp, &path, &api, false);
+	bgp_pbr_handle_entry(&bgp, &path[0], &api[0], false);
 	installed[tc->protocol] = false;
 	if (!check_rules(&bgp, "after withdrawal", installed))
 		ok = false;
+	if (tc->udp_twin)
+		bgp_pbr_handle_entry(&bgp, &path[1], &api[1], false);
 	bgp_pbr_cleanup(&bgp);
 	if (!check_hash_allocs(hashes))
 		ok = false;
@@ -811,8 +839,8 @@ int main(int argc, char **argv)
 		const struct port_case *tc = &port_cases[i];
 		bool ok = run_port_case(tc);
 
-		printf("[%-8s] %s ... %s\n", kind2str[tc->upper_bound ? BOUNDARY : POSITIVE],
-		       tc->description, ok ? "OK" : "failed");
+		printf("[%-8s] %s ... %s\n", kind2str[tc->kind], tc->description,
+		       ok ? "OK" : "failed");
 		if (!ok)
 			failures++;
 	}
