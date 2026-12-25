@@ -821,6 +821,50 @@ static bool run_icmp_case(const struct icmp_case *tc)
 	return true;
 }
 
+struct debug_case {
+	const char *description;
+	bool add, withdraw;
+};
+
+static const struct debug_case debug_cases[] = {
+	{ "TCP flags with Zebra debugging off", false, false },
+	{ "TCP flags with Zebra debugging on", true, true },
+	{ "TCP flags with Zebra debugging enabled before withdrawal", false, true },
+	{ "TCP flags with Zebra debugging disabled before withdrawal", true, false },
+};
+
+static bool run_debug_case(const struct debug_case *tc)
+{
+	static struct bgp bgp;
+	static const unsigned int installed[RULE_COUNT] = { [RULE_ANY] = 1 };
+	static const unsigned int empty[RULE_COUNT] = {};
+	struct bgp_pbr_entry_main api = {
+		.match_tcpflags_num = 1,
+		.tcpflags = { { .value = 2, .compare_operator = OPERATOR_COMPARE_EXACT_MATCH } },
+	};
+	struct bgp_path_info path = {};
+	unsigned long saved = term_bgp_debug_zebra;
+	size_t hashes = hash_allocs();
+	bool ok;
+
+	if (!prepare_drop_rule(&api)) {
+		printf("    TCP flags rule rejected\n");
+		return false;
+	}
+
+	bgp_pbr_init(&bgp);
+	term_bgp_debug_zebra = tc->add ? BGP_DEBUG_ZEBRA : 0;
+	bgp_pbr_handle_entry(&bgp, &path, &api, true);
+	ok = check_rules(&bgp, "after install", installed);
+	term_bgp_debug_zebra = tc->withdraw ? BGP_DEBUG_ZEBRA : 0;
+	bgp_pbr_handle_entry(&bgp, &path, &api, false);
+	term_bgp_debug_zebra = saved;
+	if (!check_rules(&bgp, "after withdrawal", empty))
+		ok = false;
+	bgp_pbr_cleanup(&bgp);
+	return check_hash_allocs(hashes) && ok;
+}
+
 /* waitpid(), retried if a signal interrupts it */
 static int wait_child(pid_t pid, int *status)
 {
@@ -912,8 +956,18 @@ int main(int argc, char **argv)
 			failures++;
 	}
 
+	for (size_t i = 0; i < array_size(debug_cases); i++) {
+		const struct debug_case *tc = &debug_cases[i];
+		bool ok = run_debug_case(tc);
+
+		printf("[%-8s] %s ... %s\n", kind2str[CORNER], tc->description,
+		       ok ? "OK" : "failed");
+		if (!ok)
+			failures++;
+	}
+
 	printf("\n%d of %zu cases failed\n", failures,
 	       array_size(tcases) + array_size(icmp_cases) + array_size(protocol_cases) +
-		       array_size(port_cases));
+		       array_size(port_cases) + array_size(debug_cases));
 	return failures ? 1 : 0;
 }
