@@ -507,13 +507,41 @@ static const struct protocol_case protocol_cases[] = {
 	  .expected = { [RULE_ANY] = true, [RULE_UDP] = true } },
 };
 
-static void print_rules(const char *label, const bool *rules)
+static bool check_rules(struct bgp *bgp, const char *stage, const bool *expected)
 {
-	printf("    %s:", label);
+	struct list *matches = hash_to_list(bgp->pbr_match_hash);
+	struct bgp_pbr_match *match;
+	struct listnode *node;
+	unsigned int count[RULE_COUNT] = {};
+	bool ok = true;
+
+	for (ALL_LIST_ELEMENTS_RO(matches, node, match)) {
+		size_t r;
+
+		for (r = 0; r < RULE_COUNT; r++)
+			if (match->protocol == rule2proto[r])
+				break;
+		if (r == RULE_COUNT) {
+			printf("    %s: unexpected protocol %u\n", stage, match->protocol);
+			ok = false;
+			continue;
+		}
+		count[r]++;
+		if (hashcount(match->entry_hash) != 1) {
+			printf("    %s: %s has %lu entries, expected one\n", stage, rule2str[r],
+			       hashcount(match->entry_hash));
+			ok = false;
+		}
+	}
+	list_delete(&matches);
+
 	for (size_t r = 0; r < RULE_COUNT; r++)
-		if (rules[r])
-			printf(" %s", rule2str[r]);
-	printf("\n");
+		if (count[r] != expected[r]) {
+			printf("    %s: got %u %s rules, expected %d\n", stage, count[r],
+			       rule2str[r], expected[r]);
+			ok = false;
+		}
+	return ok;
 }
 
 static bool run_protocol_case(const struct protocol_case *tc)
@@ -525,13 +553,10 @@ static bool run_protocol_case(const struct protocol_case *tc)
 		[RULE_UDP] = { .match_protocol_num = 1, .protocol = { EQ(IPPROTO_UDP) } },
 	};
 	struct bgp_path_info path[RULE_COUNT] = {};
-	bool left[RULE_COUNT] = {};
+	static const bool all[RULE_COUNT] = { true, true, true };
 	size_t hashes = hash_allocs();
-	struct bgp_pbr_match *match;
-	struct listnode *node;
-	struct list *matches;
 	unsigned long leftover;
-	bool ok = true;
+	bool ok;
 
 	for (size_t r = 0; r < RULE_COUNT; r++)
 		if (!prepare_drop_rule(&api[r])) {
@@ -542,28 +567,19 @@ static bool run_protocol_case(const struct protocol_case *tc)
 	bgp_pbr_init(&bgp);
 	for (size_t r = 0; r < RULE_COUNT; r++)
 		bgp_pbr_handle_entry(&bgp, &path[r], &api[r], true);
+	ok = check_rules(&bgp, "after install", all);
 	for (size_t i = 0; i < tc->nwithdraw; i++)
 		bgp_pbr_handle_entry(&bgp, &path[tc->withdraw[i]], &api[tc->withdraw[i]], false);
-
-	matches = hash_to_list(bgp.pbr_match_hash);
-	for (ALL_LIST_ELEMENTS_RO(matches, node, match))
-		for (size_t r = 0; r < RULE_COUNT; r++)
-			if (match->protocol == rule2proto[r] && hashcount(match->entry_hash) == 1)
-				left[r] = true;
-	list_delete(&matches);
+	if (!check_rules(&bgp, "after withdrawal", tc->expected))
+		ok = false;
 
 	for (size_t r = 0; r < RULE_COUNT; r++)
 		bgp_pbr_handle_entry(&bgp, &path[r], &api[r], false);
 	leftover = hashcount(bgp.pbr_match_hash);
 	bgp_pbr_cleanup(&bgp);
 
-	if (memcmp(left, tc->expected, sizeof(left))) {
-		print_rules("left", left);
-		print_rules("expected", tc->expected);
-		ok = false;
-	}
 	if (leftover) {
-		printf("    ipsets remaining after withdrawing every rule: %lu\n", leftover);
+		printf("    teardown: %lu ipsets remaining\n", leftover);
 		ok = false;
 	}
 	if (hash_allocs() != hashes) {
