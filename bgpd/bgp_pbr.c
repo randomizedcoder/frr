@@ -990,36 +990,20 @@ static void bgp_pbr_match_entry_hash_free(void *arg)
 	bgp_pbr_match_entry_free(bpme);
 }
 
-static void bgp_pbr_match_free(struct bgp_pbr_match *bpm)
+static void bgp_pbr_match_free(void *arg)
 {
-	hash_clean_and_free(&bpm->entry_hash, NULL);
-	XFREE(MTYPE_PBR_MATCH, bpm);
-}
+	struct bgp_pbr_match *bpm = arg;
 
-static void bgp_pbr_match_hash_free(void *arg)
-{
-	struct bgp_pbr_match *bpm;
-
-	bpm = (struct bgp_pbr_match *)arg;
-
-	hash_clean(bpm->entry_hash, bgp_pbr_match_entry_hash_free);
-
-	if (hashcount(bpm->entry_hash) == 0) {
-		/* delete iptable entry first */
-		/* then delete ipset match */
-		if (bpm->installed) {
-			if (bpm->installed_in_iptable) {
-				bgp_send_pbr_iptable(bpm->action,
-						     bpm, false);
-				bpm->installed_in_iptable = false;
-				bpm->action->refcnt--;
-			}
-			bgp_send_pbr_ipset_match(bpm, false);
-			bpm->installed = false;
-			bpm->action = NULL;
+	hash_clean_and_free(&bpm->entry_hash, bgp_pbr_match_entry_hash_free);
+	if (bpm->installed) {
+		if (bpm->installed_in_iptable) {
+			bgp_send_pbr_iptable(bpm->action, bpm, false);
+			bpm->installed_in_iptable = false;
+			bpm->action->refcnt--;
 		}
+		bgp_send_pbr_ipset_match(bpm, false);
 	}
-	bgp_pbr_match_free(bpm);
+	XFREE(MTYPE_PBR_MATCH, bpm);
 }
 
 static void *bgp_pbr_match_alloc_intern(void *arg)
@@ -1392,7 +1376,7 @@ struct bgp_pbr_match *bgp_pbr_match_iptable_lookup(vrf_id_t vrf_id,
 
 void bgp_pbr_cleanup(struct bgp *bgp)
 {
-	hash_clean_and_free(&bgp->pbr_match_hash, bgp_pbr_match_hash_free);
+	hash_clean_and_free(&bgp->pbr_match_hash, bgp_pbr_match_free);
 	hash_clean_and_free(&bgp->pbr_rule_hash, bgp_pbr_rule_hash_free);
 	hash_clean_and_free(&bgp->pbr_action_hash, bgp_pbr_action_free);
 
@@ -1709,19 +1693,6 @@ static void bgp_pbr_flush_entry(struct bgp *bgp, struct bgp_pbr_action *bpa,
 	hash_release(bpm->entry_hash, bpme);
 	bgp_pbr_match_entry_free(bpme);
 	if (hashcount(bpm->entry_hash) == 0) {
-		/* delete iptable entry first */
-		/* then delete ipset match */
-		if (bpm->installed) {
-			if (bpm->installed_in_iptable) {
-				bgp_send_pbr_iptable(bpm->action,
-						     bpm, false);
-				bpm->installed_in_iptable = false;
-				bpm->action->refcnt--;
-			}
-			bgp_send_pbr_ipset_match(bpm, false);
-			bpm->installed = false;
-			bpm->action = NULL;
-		}
 		hash_release(bgp->pbr_match_hash, bpm);
 		bgp_pbr_match_free(bpm);
 		/* XXX release pbr_match_action if not used
