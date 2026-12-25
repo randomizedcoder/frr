@@ -19,6 +19,7 @@
 {
   config,
   lib,
+  utils,
   ...
 }:
 
@@ -47,15 +48,18 @@ let
         UBSAN_OPTIONS = "log_path=${sanDir}/${d}:print_stacktrace=1";
       };
       serviceConfig = {
-        ExecStart = lib.concatStringsSep " " [
-          "${cfg.package}/sbin/${d}"
-          "-f /etc/frr/${d}.conf"
-          "-i /run/frr/${d}.pid"
-          "-z /run/frr/zserv.api"
-          "--vty_socket /run/frr"
-          "-P 0"
-          "--log stdout"
-        ];
+        ExecStart = lib.concatStringsSep " " (
+          [
+            "${cfg.package}/sbin/${d}"
+            "-f /etc/frr/${d}.conf"
+            "-i /run/frr/${d}.pid"
+            "-z /run/frr/zserv.api"
+            "--vty_socket /run/frr"
+            "-P 0"
+            "--log stdout"
+          ]
+          ++ map utils.escapeSystemdExecArg (cfg.extraArgs.${d} or [ ])
+        );
         Restart = "no";
       };
     };
@@ -72,6 +76,11 @@ in
       type = lib.types.attrsOf lib.types.lines;
       default = { };
       description = "Protocol daemons to run, each with its config file contents.";
+    };
+    extraArgs = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.listOf lib.types.str);
+      default = { };
+      description = "Additional command-line arguments for each FRR daemon.";
     };
   };
 
