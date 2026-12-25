@@ -469,18 +469,27 @@ static bool same_neighbour_as(struct bgp_path_info *a, struct bgp_path_info *b)
 }
 
 /* Pick each AS winner, then compare those winners. */
-static struct bgp_path_info *reference_best_dmed(struct bgp_dest *dest)
+static struct bgp_path_info *reference_best_dmed(struct bgp_dest *dest,
+						 struct bgp_path_info **mismatch)
 {
 	struct bgp_path_info *winners[MAX_PATHS], *a, *b;
 	unsigned int n = 0, i, j;
 
 	for (a = bgp_dest_get_bgp_path_info(dest); a; a = a->next) {
-		if (!eligible(a))
-			continue;
-		for (b = bgp_dest_get_bgp_path_info(dest); b; b = b->next)
-			if (b != a && eligible(b) && same_neighbour_as(a, b) && !prefers(a, b))
-				break;
-		if (!b)
+		bool winner = eligible(a);
+
+		if (winner) {
+			for (b = bgp_dest_get_bgp_path_info(dest); b; b = b->next)
+				if (b != a && eligible(b) && same_neighbour_as(a, b) &&
+				    !prefers(a, b))
+					break;
+			winner = !b;
+		}
+		if (winner != !!CHECK_FLAG(a->flags, BGP_PATH_DMED_SELECTED)) {
+			*mismatch = a;
+			return NULL;
+		}
+		if (winner)
 			winners[n++] = a;
 	}
 	for (i = 0; i < n; i++) {
@@ -644,7 +653,18 @@ static bool run_order(const struct bestpath_case *c, struct peer **peers, struct
 			break;
 		}
 
-		ref = dmed ? reference_best_dmed(dest) : reference_best(dest);
+		if (dmed) {
+			struct bgp_path_info *mismatch = NULL;
+
+			ref = reference_best_dmed(dest, &mismatch);
+			if (mismatch) {
+				snprintfrr(why, whylen, "%s: wrong per-AS winner flag on path %d",
+					   op, index_of(pis, c->npaths, mismatch));
+				ok = false;
+				break;
+			}
+		} else
+			ref = reference_best(dest);
 		if (c->expected_best == BEST_CYCLE && step + 1 == c->npaths) {
 			if (ref || !best || !eligible(best)) {
 				snprintfrr(why, whylen,
