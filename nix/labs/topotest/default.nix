@@ -29,6 +29,7 @@ let
   python = pkgs.python3.withPackages (ps: [
     ps.pytest
     ps.pytest-asyncio
+    ps.psutil
     ps.scapy
   ]);
 in
