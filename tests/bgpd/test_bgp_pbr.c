@@ -53,7 +53,7 @@ static size_t nentries;
 
 static void record_entry(struct bgp_pbr_match_entry *entry, bool install)
 {
-	if (!install || entry->proto != IPPROTO_ICMP)
+	if (!install)
 		return;
 
 	if (nentries < array_size(entries))
@@ -451,43 +451,109 @@ static bool prepare_drop_rule(struct bgp_pbr_entry_main *api)
 	return bgp_pbr_validate_policy_route(api);
 }
 
-static bool run_protocol_case(void)
+/* Every row installs these three rules for one prefix, then withdraws some. */
+enum rule { RULE_ANY, RULE_TCP, RULE_UDP, RULE_COUNT };
+static const char *const rule2str[] = { "any", "TCP", "UDP" };
+static const uint8_t rule2proto[] = { 0, IPPROTO_TCP, IPPROTO_UDP };
+
+struct protocol_case {
+	const char *description;
+	enum kind kind;
+	enum rule withdraw[RULE_COUNT];
+	size_t nwithdraw;
+	bool expected[RULE_COUNT]; /* rules still installed */
+};
+
+static const struct protocol_case protocol_cases[] = {
+	{ .description = "TCP withdrawal leaves UDP and any protocol",
+	  .kind = POSITIVE,
+	  .withdraw = { RULE_TCP },
+	  .nwithdraw = 1,
+	  .expected = { [RULE_ANY] = true, [RULE_UDP] = true } },
+	{ .description = "UDP withdrawal leaves TCP and any protocol",
+	  .kind = POSITIVE,
+	  .withdraw = { RULE_UDP },
+	  .nwithdraw = 1,
+	  .expected = { [RULE_ANY] = true, [RULE_TCP] = true } },
+	{ .description = "any-protocol withdrawal leaves TCP and UDP",
+	  .kind = POSITIVE,
+	  .withdraw = { RULE_ANY },
+	  .nwithdraw = 1,
+	  .expected = { [RULE_TCP] = true, [RULE_UDP] = true } },
+	{ .description = "withdrawing all three rules leaves nothing",
+	  .kind = BOUNDARY,
+	  .withdraw = { RULE_ANY, RULE_TCP, RULE_UDP },
+	  .nwithdraw = 3 },
+	{ .description = "a repeated TCP withdrawal removes nothing more",
+	  .kind = CORNER,
+	  .withdraw = { RULE_TCP, RULE_TCP },
+	  .nwithdraw = 2,
+	  .expected = { [RULE_ANY] = true, [RULE_UDP] = true } },
+};
+
+static void print_rules(const char *label, const bool *rules)
+{
+	printf("    %s:", label);
+	for (size_t r = 0; r < RULE_COUNT; r++)
+		if (rules[r])
+			printf(" %s", rule2str[r]);
+	printf("\n");
+}
+
+static bool run_protocol_case(const struct protocol_case *tc)
 {
 	static struct bgp bgp;
-	struct bgp_pbr_entry_main any = { .match_dscp_num = 1, .dscp = { EQ(10) } };
-	struct bgp_pbr_entry_main tcp = { .match_protocol_num = 1,
-					  .protocol = { EQ(IPPROTO_TCP) } };
-	struct bgp_pbr_entry_main udp = { .match_protocol_num = 1,
-					  .protocol = { EQ(IPPROTO_UDP) } };
-	struct bgp_path_info any_path = {}, tcp_path = {}, udp_path = {};
+	struct bgp_pbr_entry_main api[RULE_COUNT] = {
+		[RULE_ANY] = { .match_dscp_num = 1, .dscp = { EQ(10) } },
+		[RULE_TCP] = { .match_protocol_num = 1, .protocol = { EQ(IPPROTO_TCP) } },
+		[RULE_UDP] = { .match_protocol_num = 1, .protocol = { EQ(IPPROTO_UDP) } },
+	};
+	struct bgp_path_info path[RULE_COUNT] = {};
+	bool left[RULE_COUNT] = {};
+	size_t hashes = hash_allocs();
 	struct bgp_pbr_match *match;
-	struct list *remaining;
-	bool ok;
+	struct listnode *node;
+	struct list *matches;
+	unsigned long leftover;
+	bool ok = true;
 
-	if (!prepare_drop_rule(&any) || !prepare_drop_rule(&tcp) || !prepare_drop_rule(&udp))
-		return false;
+	for (size_t r = 0; r < RULE_COUNT; r++)
+		if (!prepare_drop_rule(&api[r])) {
+			printf("    %s rule rejected\n", rule2str[r]);
+			return false;
+		}
 
 	bgp_pbr_init(&bgp);
-	bgp_pbr_handle_entry(&bgp, &any_path, &any, true);
-	bgp_pbr_handle_entry(&bgp, &tcp_path, &tcp, true);
-	bgp_pbr_handle_entry(&bgp, &udp_path, &udp, true);
-	ok = hashcount(bgp.pbr_match_hash) == 3;
+	for (size_t r = 0; r < RULE_COUNT; r++)
+		bgp_pbr_handle_entry(&bgp, &path[r], &api[r], true);
+	for (size_t i = 0; i < tc->nwithdraw; i++)
+		bgp_pbr_handle_entry(&bgp, &path[tc->withdraw[i]], &api[tc->withdraw[i]], false);
 
-	bgp_pbr_handle_entry(&bgp, &any_path, &any, false);
-	ok &= hashcount(bgp.pbr_match_hash) == 2;
-	bgp_pbr_handle_entry(&bgp, &tcp_path, &tcp, false);
-	remaining = hash_to_list(bgp.pbr_match_hash);
-	match = listnode_head(remaining);
-	if (listcount(remaining) != 1 || match->protocol != IPPROTO_UDP ||
-	    hashcount(match->entry_hash) != 1) {
-		printf("    expected only the UDP entry after TCP withdrawal\n");
+	matches = hash_to_list(bgp.pbr_match_hash);
+	for (ALL_LIST_ELEMENTS_RO(matches, node, match))
+		for (size_t r = 0; r < RULE_COUNT; r++)
+			if (match->protocol == rule2proto[r] && hashcount(match->entry_hash) == 1)
+				left[r] = true;
+	list_delete(&matches);
+
+	for (size_t r = 0; r < RULE_COUNT; r++)
+		bgp_pbr_handle_entry(&bgp, &path[r], &api[r], false);
+	leftover = hashcount(bgp.pbr_match_hash);
+	bgp_pbr_cleanup(&bgp);
+
+	if (memcmp(left, tc->expected, sizeof(left))) {
+		print_rules("left", left);
+		print_rules("expected", tc->expected);
 		ok = false;
 	}
-	list_delete(&remaining);
-
-	bgp_pbr_handle_entry(&bgp, &udp_path, &udp, false);
-	ok &= hashcount(bgp.pbr_match_hash) == 0;
-	bgp_pbr_cleanup(&bgp);
+	if (leftover) {
+		printf("    ipsets remaining after withdrawing every rule: %lu\n", leftover);
+		ok = false;
+	}
+	if (hash_allocs() != hashes) {
+		printf("    hash allocations leaked: %zu\n", hash_allocs() - hashes);
+		ok = false;
+	}
 	return ok;
 }
 #undef EQ
@@ -569,7 +635,6 @@ static int wait_child(pid_t pid, int *status)
 int main(int argc, char **argv)
 {
 	int failures = 0;
-	bool protocol_ok;
 
 	printf("BGP Flowspec PBR tests\n\n");
 
@@ -627,13 +692,17 @@ int main(int argc, char **argv)
 			failures++;
 	}
 
-	protocol_ok = run_protocol_case();
-	printf("[%-8s] TCP withdrawal leaves UDP for the same prefix ... %s\n", kind2str[POSITIVE],
-	       protocol_ok ? "OK" : "failed");
-	if (!protocol_ok)
-		failures++;
+	for (size_t i = 0; i < array_size(protocol_cases); i++) {
+		const struct protocol_case *tc = &protocol_cases[i];
+		bool ok = run_protocol_case(tc);
+
+		printf("[%-8s] %s ... %s\n", kind2str[tc->kind], tc->description,
+		       ok ? "OK" : "failed");
+		if (!ok)
+			failures++;
+	}
 
 	printf("\n%d of %zu cases failed\n", failures,
-	       array_size(tcases) + array_size(icmp_cases) + 1);
+	       array_size(tcases) + array_size(icmp_cases) + array_size(protocol_cases));
 	return failures ? 1 : 0;
 }
