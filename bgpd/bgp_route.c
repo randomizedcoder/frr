@@ -3635,6 +3635,15 @@ void bgp_path_info_move_to_head(struct bgp_dest *dest, struct bgp_path_info *pi)
 	bgp_dest_set_bgp_path_info(dest, pi);
 }
 
+static bool bgp_dmed_candidate(const struct bgp *bgp, const struct bgp_path_info *pi)
+{
+	if (CHECK_FLAG(pi->flags, BGP_PATH_DMED_CHECK) || BGP_PATH_HOLDDOWN(pi))
+		return false;
+
+	return pi->peer == bgp->peer_self || CHECK_FLAG(pi->peer->sflags, PEER_STATUS_NSF_WAIT) ||
+	       peer_established(pi->peer->connection);
+}
+
 void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 			struct bgp_maxpaths_cfg *mpath_cfg,
 			struct bgp_path_info_pair *result, afi_t afi,
@@ -3672,7 +3681,6 @@ void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 	}
 
 	/* bgp deterministic-med */
-	new_select = NULL;
 	if (CHECK_FLAG(bgp->flags, BGP_FLAG_DETERMINISTIC_MED)) {
 		/* Clear BGP_PATH_DMED_SELECTED for all paths */
 		for (pi1 = bgp_dest_get_bgp_path_info(dest); pi1;
@@ -3685,28 +3693,13 @@ void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 		for (pi1 = bgp_dest_get_bgp_path_info(dest); pi1;
 		     pi1 = pi1->next) {
 			enum bgp_path_selection_reason group_reason = bgp_path_selection_first;
+			struct bgp_path_info *group_best = pi1;
 
-			if (CHECK_FLAG(pi1->flags, BGP_PATH_DMED_CHECK))
+			if (!bgp_dmed_candidate(bgp, pi1))
 				continue;
-			if (BGP_PATH_HOLDDOWN(pi1))
-				continue;
-			if (pi1->peer != bgp->peer_self &&
-			    !CHECK_FLAG(pi1->peer->sflags,
-					PEER_STATUS_NSF_WAIT)) {
-				if (!peer_established(pi1->peer->connection))
-					continue;
-			}
 
-			new_select = pi1;
 			for (pi2 = pi1->next; pi2; pi2 = pi2->next) {
-				if (CHECK_FLAG(pi2->flags, BGP_PATH_DMED_CHECK))
-					continue;
-				if (BGP_PATH_HOLDDOWN(pi2))
-					continue;
-				if (pi2->peer != bgp->peer_self &&
-				    !CHECK_FLAG(pi2->peer->sflags,
-						PEER_STATUS_NSF_WAIT) &&
-				    !peer_established(pi2->peer->connection))
+				if (!bgp_dmed_candidate(bgp, pi2))
 					continue;
 
 				if (!aspath_cmp_left(pi1->attr->aspath,
@@ -3715,39 +3708,34 @@ void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 							    pi2->attr->aspath))
 					continue;
 
-				if (bgp_path_info_cmp(bgp, pi2, new_select, &paths_eq, mpath_cfg,
+				if (bgp_path_info_cmp(bgp, pi2, group_best, &paths_eq, mpath_cfg,
 						      debug, pfx_buf, afi, safi, &group_reason)) {
-					bgp_path_info_unset_flag(dest,
-								 new_select,
+					bgp_path_info_unset_flag(dest, group_best,
 								 BGP_PATH_DMED_SELECTED);
-					new_select = pi2;
+					group_best = pi2;
 				}
 
 				bgp_path_info_set_flag(dest, pi2,
 						       BGP_PATH_DMED_CHECK);
 			}
-			bgp_path_info_set_flag(dest, new_select,
-					       BGP_PATH_DMED_CHECK);
-			bgp_path_info_set_flag(dest, new_select,
-					       BGP_PATH_DMED_SELECTED);
+			bgp_path_info_set_flag(dest, group_best, BGP_PATH_DMED_CHECK);
+			bgp_path_info_set_flag(dest, group_best, BGP_PATH_DMED_SELECTED);
 
 			if (!dmed_best) {
-				dmed_best = new_select;
+				dmed_best = group_best;
 				dmed_reason = group_reason;
-			} else if (bgp_path_info_cmp(bgp, new_select, dmed_best, &paths_eq,
+			} else if (bgp_path_info_cmp(bgp, group_best, dmed_best, &paths_eq,
 						     mpath_cfg, debug, pfx_buf, afi, safi,
 						     &dmed_reason)) {
-				dmed_best = new_select;
+				dmed_best = group_best;
 			}
 
 			if (debug) {
-				bgp_path_info_path_with_addpath_rx_str(
-					new_select, path_buf, sizeof(path_buf));
-				zlog_debug(
-					"(%s:%u:%u)%pBD: %s is the bestpath from AS %u",
-					dv.name, dv.id, dv.table_id, dest, path_buf,
-					aspath_get_first_as(
-						new_select->attr->aspath));
+				bgp_path_info_path_with_addpath_rx_str(group_best, path_buf,
+								       sizeof(path_buf));
+				zlog_debug("(%s:%u:%u)%pBD: %s is the bestpath from AS %u",
+					   dv.name, dv.id, dv.table_id, dest, path_buf,
+					   aspath_get_first_as(group_best->attr->aspath));
 			}
 		}
 	}
