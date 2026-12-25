@@ -12,6 +12,7 @@
 
 #include "frr_pthread.h"
 #include "privs.h"
+#include "prng.h"
 #include "sockunion.h"
 #include "vrf.h"
 
@@ -210,14 +211,7 @@ static struct bestpath_case cases[] = {
 		.expected_best = 1,
 	},
 	{
-		.description = "255 paths",
-		.npaths = MAX_PATHS, .remove = -1, .orders = 20,
-		.flags = BGP_FLAG_ALWAYS_COMPARE_MED,
-		.generate = generate_255,
-		.expected_best = BEST_REFERENCE,
-	},
-	{
-		.description = "insertion comparison bound",
+		.description = "255 paths and insertion comparison bound",
 		.npaths = MAX_PATHS, .remove = -1, .orders = 20,
 		.flags = BGP_FLAG_ALWAYS_COMPARE_MED,
 		.generate = generate_255, .check_comparisons = true,
@@ -343,27 +337,18 @@ static struct bgp *bgp;
 static as_t asn = 100;
 static uint32_t peer_count;
 static uint32_t prefix_count;
-static uint64_t rng;
-
-static uint32_t rand32(void)
-{
-	rng ^= rng << 13;
-	rng ^= rng >> 7;
-	rng ^= rng << 17;
-	return (uint32_t)(rng >> 16);
-}
 
 /* Seeded attrs; always-compare-med keeps the order total. */
 static void generate_255(struct bestpath_case *c)
 {
 	static char aspaths[MAX_PATHS][32];
+	struct prng *rng = prng_new(255);
 
-	rng = 255;
 	for (unsigned int i = 0; i < c->npaths; i++) {
 		struct path_spec *s = &c->paths[i];
 
-		s->as = 65001 + rand32() % 5;
-		switch (rand32() % 3) {
+		s->as = 65001 + prng_rand(rng) % 5;
+		switch (prng_rand(rng) % 3) {
 		case 0:
 			snprintfrr(aspaths[i], sizeof(aspaths[i]), "%u", s->as);
 			break;
@@ -374,20 +359,23 @@ static void generate_255(struct bestpath_case *c)
 			snprintfrr(aspaths[i], sizeof(aspaths[i]), "%u 65100 65200", s->as);
 		}
 		s->aspath = aspaths[i];
-		s->lpref = rand32() % 2 ? 200 : 100;
-		s->med = rand32() % 1000;
-		s->origin = rand32() % 3;
+		s->lpref = prng_rand(rng) % 2 ? 200 : 100;
+		s->med = prng_rand(rng) % 1000;
+		s->origin = prng_rand(rng) % 3;
 	}
+	prng_free(rng);
 }
 
 /* Seeded MEDs in 8 neighbour ASes: MED cycles across ASes are likely. */
 static void generate_dmed(struct bestpath_case *c)
 {
-	rng = 64;
+	struct prng *rng = prng_new(64);
+
 	for (unsigned int i = 0; i < c->npaths; i++) {
-		c->paths[i].as = 65001 + rand32() % 8;
-		c->paths[i].med = rand32() % 100;
+		c->paths[i].as = 65001 + prng_rand(rng) % 8;
+		c->paths[i].med = prng_rand(rng) % 100;
 	}
+	prng_free(rng);
 }
 
 static struct peer *peer_setup(const struct path_spec *s, unsigned int index)
@@ -649,15 +637,11 @@ static bool run_order(const struct bestpath_case *c, struct peer **peers, struct
 			ok = false;
 			break;
 		}
-		if (c->check_comparisons) {
-			/* Each existing path needs at most one comparison. */
-			if (comparisons > step) {
-				snprintfrr(why, whylen,
-					   "%s: %" PRIu64 " comparisons, expected at most %u", op,
-					   comparisons, step);
-				ok = false;
-			}
-			continue;
+		if (c->check_comparisons && comparisons > step) {
+			snprintfrr(why, whylen, "%s: %" PRIu64 " comparisons, expected at most %u",
+				   op, comparisons, step);
+			ok = false;
+			break;
 		}
 
 		ref = dmed ? reference_best_dmed(dest) : reference_best(dest);
@@ -714,10 +698,10 @@ static bool next_permutation(unsigned int *a, unsigned int n)
 	return true;
 }
 
-static void shuffle(unsigned int *a, unsigned int n)
+static void shuffle(struct prng *rng, unsigned int *a, unsigned int n)
 {
 	for (unsigned int i = n - 1; i > 0; i--) {
-		unsigned int j = rand32() % (i + 1), t = a[i];
+		unsigned int j = prng_rand(rng) % (i + 1), t = a[i];
 
 		a[i] = a[j];
 		a[j] = t;
@@ -746,6 +730,7 @@ static bool run_case(struct bestpath_case *c, char *why, size_t whylen)
 	unsigned int order[MAX_PATHS];
 	unsigned int orders = 0;
 	bool ok = true, exhaustive = c->npaths <= 6;
+	struct prng *rng = exhaustive ? NULL : prng_new(0x9e3779b97f4a7c15ULL);
 	int expected = c->expected_best;
 	struct outcome out = {};
 
@@ -764,10 +749,9 @@ static bool run_case(struct bestpath_case *c, char *why, size_t whylen)
 		order[i] = i;
 	}
 
-	rng = 0x9e3779b97f4a7c15ULL;
 	do {
 		if (!exhaustive)
-			shuffle(order, c->npaths);
+			shuffle(rng, order, c->npaths);
 		if (!run_order(c, peers, attrs, order, &out, why, whylen)) {
 			ok = false;
 			break;
@@ -794,6 +778,7 @@ static bool run_case(struct bestpath_case *c, char *why, size_t whylen)
 		orders++;
 	} while (exhaustive ? next_permutation(order, c->npaths) : orders < c->orders);
 
+	prng_free(rng);
 	if (!ok) {
 		add_order(c, order, orders, why, whylen);
 		if (out.corrupt) {
