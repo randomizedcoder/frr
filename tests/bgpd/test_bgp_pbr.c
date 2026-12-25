@@ -564,7 +564,6 @@ static bool run_protocol_case(const struct protocol_case *tc)
 {
 	static struct bgp bgp;
 	struct bgp_pbr_entry_main api[RULE_COUNT] = {
-		[RULE_ANY] = { .match_dscp_num = 1, .dscp = { EQ(10) } },
 		[RULE_TCP] = { .match_protocol_num = 1, .protocol = { EQ(IPPROTO_TCP) } },
 		[RULE_UDP] = { .match_protocol_num = 1, .protocol = { EQ(IPPROTO_UDP) } },
 	};
@@ -574,11 +573,14 @@ static bool run_protocol_case(const struct protocol_case *tc)
 	unsigned long leftover;
 	bool ok;
 
-	for (size_t r = 0; r < RULE_COUNT; r++)
+	for (size_t r = 0; r < RULE_COUNT; r++) {
+		api[r].match_dscp_num = 1;
+		api[r].dscp[0] = (struct bgp_pbr_match_val)EQ(10);
 		if (!prepare_drop_rule(&api[r])) {
 			printf("    %s rule rejected\n", rule2str[r]);
 			return false;
 		}
+	}
 
 	bgp_pbr_init(&bgp);
 	for (size_t r = 0; r < RULE_COUNT; r++)
