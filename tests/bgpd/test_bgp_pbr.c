@@ -68,18 +68,43 @@ static struct sent_entry entry_values(const struct bgp_pbr_match_entry *entry)
 	};
 }
 
+/* Record the action reference count at each Zebra delete. */
+static char removals[128];
+
+static void record_removal(const char *what, const struct bgp_pbr_action *action)
+{
+	char event[32];
+
+	snprintfrr(event, sizeof(event), "%s(%u) ", what, action->refcnt);
+	strlcat(removals, event, sizeof(removals));
+}
+
 static void record_entry(struct bgp_pbr_match_entry *entry, bool install)
 {
-	if (!install)
+	if (!install) {
+		record_removal("entry", entry->backpointer->action);
 		return;
+	}
 
 	if (nentries < array_size(entries))
 		entries[nentries] = entry_values(entry);
 	nentries++;
 }
 
-#define bgp_send_pbr_ipset_match(match, install)     ((void)0)
-#define bgp_send_pbr_iptable(action, match, install) ((void)0)
+static void record_set(struct bgp_pbr_match *match, bool install)
+{
+	if (!install)
+		record_removal("set", match->action);
+}
+
+static void record_table(struct bgp_pbr_action *action, struct bgp_pbr_match *match, bool install)
+{
+	if (!install)
+		record_removal("table", action);
+}
+
+#define bgp_send_pbr_ipset_match		     record_set
+#define bgp_send_pbr_iptable			     record_table
 #define bgp_send_pbr_ipset_entry_match		     record_entry
 #undef zlog_debug
 #define zlog_debug test_zlog_debug
@@ -755,6 +780,81 @@ static bool run_port_case(const struct port_case *tc)
 	bgp_pbr_cleanup(&bgp);
 	return check_hash_allocs(hashes) && ok;
 }
+
+static bool run_cleanup_case(bool bulk)
+{
+	static struct bgp bgp;
+	struct bgp_pbr_entry_main api[2] = {};
+	struct bgp_path_info path[2] = {};
+	struct bgp_path_info_extra extra[2] = {};
+	struct bgp_path_info_extra_fs fs[2] = {};
+	struct bgp_pbr_match *match;
+	struct bgp_pbr_match_entry *entry;
+	struct list *items;
+	struct listnode *node;
+	size_t hashes = hash_allocs();
+	bool ok = true;
+
+	for (size_t i = 0; i < array_size(api); i++) {
+		api[i].match_protocol_num = 1;
+		api[i].protocol[0] = (struct bgp_pbr_match_val)EQ(IPPROTO_TCP);
+		api[i].match_dst_port_num = 1;
+		api[i].dst_port[0] = (struct bgp_pbr_match_val)EQ(80 + i);
+		if (!prepare_drop_rule(&api[i]))
+			return false;
+		path[i].extra = &extra[i];
+		extra[i].flowspec = &fs[i];
+	}
+
+	nentries = 0;
+	removals[0] = '\0';
+	bgp_pbr_init(&bgp);
+	for (size_t i = 0; i < array_size(api); i++)
+		bgp_pbr_handle_entry(&bgp, &path[i], &api[i], true);
+	match = only_item(bgp.pbr_match_hash);
+	if (!match || hashcount(match->entry_hash) != 2 || match->action->refcnt) {
+		printf("    expected one ipset with two pending entries\n");
+		bgp_pbr_cleanup(&bgp);
+		return false;
+	}
+
+	/* Mirror Zebra acknowledgments for the set, its entries and one table rule. */
+	match->installed = true;
+	match->installed_in_iptable = true;
+	match->action->refcnt++;
+	items = hash_to_list(match->entry_hash);
+	for (ALL_LIST_ELEMENTS_RO(items, node, entry)) {
+		struct bgp_path_info *pi = entry->path;
+
+		entry->installed = true;
+		listnode_add_force(&pi->extra->flowspec->bgp_fs_pbr, entry);
+	}
+	list_delete(&items);
+
+	if (!bulk) {
+		bgp_pbr_handle_entry(&bgp, &path[0], &api[0], false);
+		if (strcmp(removals, "entry(1) ") || only_item(bgp.pbr_match_hash) != match ||
+		    hashcount(match->entry_hash) != 1 || match->action->refcnt != 1 ||
+		    listcount(fs[0].bgp_fs_pbr) || listcount(fs[1].bgp_fs_pbr) != 1) {
+			printf("    first withdrawal: %s\n", removals);
+			ok = false;
+		}
+		bgp_pbr_handle_entry(&bgp, &path[1], &api[1], false);
+		if (hashcount(bgp.pbr_match_hash) || listcount(fs[1].bgp_fs_pbr)) {
+			printf("    last withdrawal left an ipset or a path link\n");
+			ok = false;
+		}
+	}
+	bgp_pbr_cleanup(&bgp);
+	for (size_t i = 0; i < array_size(fs); i++)
+		list_delete(&fs[i].bgp_fs_pbr);
+	if (strcmp(removals, "entry(1) entry(1) table(1) set(0) ")) {
+		printf("    unexpected removals: %s\n", removals);
+		ok = false;
+	}
+	return check_hash_allocs(hashes) && ok;
+}
+
 #undef LE
 #undef LT
 #undef GE
@@ -878,6 +978,10 @@ static int wait_child(pid_t pid, int *status)
 
 int main(int argc, char **argv)
 {
+	static const char *const cleanup_cases[] = {
+		"withdraw installed entries individually",
+		"clean up installed entries in bulk",
+	};
 	int failures = 0;
 
 	printf("BGP Flowspec PBR tests\n\n");
@@ -966,8 +1070,18 @@ int main(int argc, char **argv)
 			failures++;
 	}
 
+	for (size_t i = 0; i < array_size(cleanup_cases); i++) {
+		bool ok = run_cleanup_case(i == 1);
+
+		printf("[%-8s] %s ... %s\n", kind2str[POSITIVE], cleanup_cases[i],
+		       ok ? "OK" : "failed");
+		if (!ok)
+			failures++;
+	}
+
 	printf("\n%d of %zu cases failed\n", failures,
 	       array_size(tcases) + array_size(icmp_cases) + array_size(protocol_cases) +
-		       array_size(port_cases) + array_size(debug_cases));
+		       array_size(port_cases) + array_size(debug_cases) +
+		       array_size(cleanup_cases));
 	return failures ? 1 : 0;
 }
