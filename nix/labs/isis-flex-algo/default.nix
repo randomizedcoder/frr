@@ -12,7 +12,12 @@
 #
 # Before the renumber every router elects rt1's definition. Afterwards rt1
 # must leave its definition out of the advertisement, so every router elects
-# rt2's and still decodes rt1's LSP and its Router Capability. isisd refuses
+# rt2's and still decodes rt1's LSP and its Router Capability.
+#
+# Then forwarding: with rt1's maps restored and rt2's definition removed,
+# rt1 is the only source. Renumbering again leaves no definition, so every
+# router must stop taking part and withdraw its Flex-Algo 128 labels; they
+# return once the maps are restored (RFC 9350 section 5.3). isisd refuses
 # such a definition when it is configured directly (FRRouting/frr#24057);
 # the renumber reaches isisd without that check, so this exercises the
 # encoder. FRR without the fix wraps the sub-TLV and TLV lengths.
@@ -45,6 +50,12 @@ let
     };
   };
 
+  affinityMaps = ''
+    affinity-map red bit-position 0
+    affinity-map a bit-position 1
+    affinity-map b bit-position 2
+  '';
+
   node =
     name:
     { lab, lib, ... }:
@@ -62,10 +73,19 @@ let
     {
       frrLab = {
         package = frr;
-        daemons.isisd = ''
-          affinity-map red bit-position 0
-          affinity-map a bit-position 1
-          affinity-map b bit-position 2
+        # Every link carries affinity b, so rt1's include-any b has paths.
+        # zebra interface and affinity-map config is read by mgmtd.
+        daemons.mgmtd =
+          affinityMaps
+          + lib.concatMapStrings (link: ''
+            interface ${link.ifname}
+             link-params
+              enable
+              affinity b
+             exit-link-params
+            !
+          '') lab.links;
+        daemons.isisd = affinityMaps + ''
           !
           interface lo
            ip router isis 1
@@ -76,9 +96,11 @@ let
            net 49.0000.${lab.sysid}.00
            is-type level-1
            lsp-gen-interval 1
+           mpls-te on
            segment-routing on
            segment-routing global-block 16000 23999
            segment-routing prefix ${lab.loopback}/32 index ${toString lab.index}
+           segment-routing prefix ${lab.loopback}/32 algorithm 128 index ${toString (100 + lab.index)}
            flex-algo 128
             dataplane sr-mpls
           ${lib.optionalString (definition != null) (
@@ -122,5 +144,11 @@ microvmLib.mkLab {
       b = 1022;
     };
     elected = "rt2";
+    # Global block 16000 + algorithm 128 index 100 + node index.
+    algorithmLabelBase = 16100;
+    restore = {
+      a = 1;
+      b = 2;
+    };
   };
 }
