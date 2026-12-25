@@ -1812,6 +1812,93 @@ static int bgp_pbr_get_remaining_entry(struct hash_bucket *bucket, void *arg)
 	return HASHWALK_ABORT;
 }
 
+static void bgp_pbr_build_ipset_keys(const struct bgp_pbr_filter *bpf, struct bgp_pbr_match *match,
+				     struct bgp_pbr_match_entry *entry)
+{
+	const struct bgp_pbr_range_port *src_port = bpf->src_port;
+	const struct bgp_pbr_range_port *dst_port = bpf->dst_port;
+	const struct bgp_pbr_range_port *pkt_len = bpf->pkt_len;
+	bool icmp = bpf->protocol == IPPROTO_ICMP;
+	bool has_port;
+
+	memset(match, 0, sizeof(*match));
+	memset(entry, 0, sizeof(*entry));
+	match->vrf_id = bpf->vrf_id;
+	match->family = bpf->family;
+	match->protocol = bpf->protocol;
+	entry->proto = bpf->protocol;
+	if (bpf->protocol)
+		SET_FLAG(match->flags, MATCH_PROTOCOL_SET);
+
+	if (bpf->src) {
+		SET_FLAG(match->flags, MATCH_IP_SRC_SET);
+		prefix_copy(&entry->src, bpf->src);
+	} else
+		entry->src.family = bpf->family;
+	if (bpf->dst) {
+		SET_FLAG(match->flags, MATCH_IP_DST_SET);
+		prefix_copy(&entry->dst, bpf->dst);
+	} else
+		entry->dst.family = bpf->family;
+
+	if (src_port) {
+		entry->src_port_min = src_port->min_port;
+		entry->src_port_max = src_port->max_port;
+		if (src_port->min_port || icmp)
+			SET_FLAG(match->flags, MATCH_PORT_SRC_SET);
+		if (src_port->max_port)
+			SET_FLAG(match->flags, MATCH_PORT_SRC_RANGE_SET);
+	}
+	if (dst_port) {
+		entry->dst_port_min = dst_port->min_port;
+		entry->dst_port_max = dst_port->max_port;
+		if (dst_port->min_port || icmp)
+			SET_FLAG(match->flags, MATCH_PORT_DST_SET);
+		if (dst_port->max_port)
+			SET_FLAG(match->flags, MATCH_PORT_DST_RANGE_SET);
+	}
+
+	has_port = CHECK_FLAG(match->flags, MATCH_PORT_DST_SET | MATCH_PORT_SRC_SET);
+	if (icmp && has_port)
+		SET_FLAG(match->flags, MATCH_ICMP_SET);
+	if (bpf->src && bpf->dst)
+		match->type = has_port ? IPSET_NET_PORT_NET : IPSET_NET_NET;
+	else
+		match->type = has_port ? IPSET_NET_PORT : IPSET_NET;
+
+	if (pkt_len) {
+		match->pkt_len_min = pkt_len->min_port;
+		match->pkt_len_max = pkt_len->max_port;
+	} else if (bpf->pkt_len_val) {
+		if (bpf->pkt_len_val->mask)
+			SET_FLAG(match->flags, MATCH_PKT_LEN_INVERSE_SET);
+		match->pkt_len_min = bpf->pkt_len_val->val;
+	}
+	if (bpf->tcp_flags) {
+		match->tcp_flags = bpf->tcp_flags->val;
+		match->tcp_mask_flags = bpf->tcp_flags->mask;
+	}
+	if (bpf->dscp) {
+		if (bpf->dscp->mask)
+			SET_FLAG(match->flags, MATCH_DSCP_INVERSE_SET);
+		else
+			SET_FLAG(match->flags, MATCH_DSCP_SET);
+		match->dscp_value = bpf->dscp->val;
+	}
+	if (bpf->flow_label) {
+		if (bpf->flow_label->mask)
+			SET_FLAG(match->flags, MATCH_FLOW_LABEL_INVERSE_SET);
+		else
+			SET_FLAG(match->flags, MATCH_FLOW_LABEL_SET);
+		match->flow_label = bpf->flow_label->val;
+	}
+	if (bpf->fragment) {
+		if (bpf->fragment->mask)
+			SET_FLAG(match->flags, MATCH_FRAGMENT_INVERSE_SET);
+		match->fragment = bpf->fragment->val;
+	}
+}
+
 static void bgp_pbr_policyroute_remove_from_zebra_unit(
 	struct bgp *bgp, struct bgp_path_info *path, struct bgp_pbr_filter *bpf)
 {
@@ -1819,29 +1906,14 @@ static void bgp_pbr_policyroute_remove_from_zebra_unit(
 	struct bgp_pbr_match_entry temp2;
 	struct bgp_pbr_rule pbr_rule;
 	struct bgp_pbr_rule *bpr;
-	struct bgp_pbr_match *bpm;
-	struct bgp_pbr_match_entry *bpme;
 	struct bgp_pbr_match_entry_remain bpmer;
-	struct bgp_pbr_range_port *src_port;
-	struct bgp_pbr_range_port *dst_port;
-	struct bgp_pbr_range_port *pkt_len;
 	struct bgp_pbr_rule_remain bprr;
 
 	if (!bpf)
 		return;
-	src_port = bpf->src_port;
-	dst_port = bpf->dst_port;
-	pkt_len = bpf->pkt_len;
 
 	if (BGP_DEBUG(zebra, ZEBRA))
 		bgp_pbr_dump_entry(bpf, false);
-
-	/* as we don't know information from EC
-	 * look for bpm that have the bpm
-	 * with vrf_id characteristics
-	 */
-	memset(&temp2, 0, sizeof(temp2));
-	memset(&temp, 0, sizeof(temp));
 
 	if (bpf->type == BGP_PBR_IPRULE) {
 		memset(&pbr_rule, 0, sizeof(pbr_rule));
@@ -1873,97 +1945,12 @@ static void bgp_pbr_policyroute_remove_from_zebra_unit(
 		return;
 	}
 
-	temp.family = bpf->family;
-	if (bpf->src) {
-		SET_FLAG(temp.flags, MATCH_IP_SRC_SET);
-		prefix_copy(&temp2.src, bpf->src);
-	} else
-		temp2.src.family = bpf->family;
-	if (bpf->dst) {
-		SET_FLAG(temp.flags, MATCH_IP_DST_SET);
-		prefix_copy(&temp2.dst, bpf->dst);
-	} else
-		temp2.dst.family = bpf->family;
-	if (src_port && (src_port->min_port || bpf->protocol == IPPROTO_ICMP)) {
-		if (bpf->protocol == IPPROTO_ICMP)
-			SET_FLAG(temp.flags, MATCH_ICMP_SET);
-		SET_FLAG(temp.flags, MATCH_PORT_SRC_SET);
-		temp2.src_port_min = src_port->min_port;
-	}
-	if (src_port && src_port->max_port) {
-		SET_FLAG(temp.flags, MATCH_PORT_SRC_RANGE_SET);
-		temp2.src_port_max = src_port->max_port;
-	}
-	if (dst_port && (dst_port->min_port || bpf->protocol == IPPROTO_ICMP)) {
-		if (bpf->protocol == IPPROTO_ICMP)
-			SET_FLAG(temp.flags, MATCH_ICMP_SET);
-		SET_FLAG(temp.flags, MATCH_PORT_DST_SET);
-		temp2.dst_port_min = dst_port->min_port;
-	}
-	if (dst_port && dst_port->max_port) {
-		SET_FLAG(temp.flags, MATCH_PORT_DST_RANGE_SET);
-		temp2.dst_port_max = dst_port->max_port;
-	}
-	temp2.proto = bpf->protocol;
-	if (bpf->protocol)
-		SET_FLAG(temp.flags, MATCH_PROTOCOL_SET);
-
-	if (pkt_len) {
-		temp.pkt_len_min = pkt_len->min_port;
-		if (pkt_len->max_port)
-			temp.pkt_len_max = pkt_len->max_port;
-	} else if (bpf->pkt_len_val) {
-		if (bpf->pkt_len_val->mask)
-			SET_FLAG(temp.flags, MATCH_PKT_LEN_INVERSE_SET);
-		temp.pkt_len_min = bpf->pkt_len_val->val;
-	}
-	if (bpf->tcp_flags) {
-		temp.tcp_flags = bpf->tcp_flags->val;
-		temp.tcp_mask_flags = bpf->tcp_flags->mask;
-	}
-	if (bpf->dscp) {
-		if (bpf->dscp->mask)
-			SET_FLAG(temp.flags, MATCH_DSCP_INVERSE_SET);
-		else
-			SET_FLAG(temp.flags, MATCH_DSCP_SET);
-		temp.dscp_value = bpf->dscp->val;
-	}
-	if (bpf->flow_label) {
-		if (bpf->flow_label->mask)
-			SET_FLAG(temp.flags, MATCH_FLOW_LABEL_INVERSE_SET);
-		else
-			SET_FLAG(temp.flags, MATCH_FLOW_LABEL_SET);
-		temp.flow_label = bpf->flow_label->val;
-	}
-
-	if (bpf->fragment) {
-		if (bpf->fragment->mask)
-			SET_FLAG(temp.flags, MATCH_FRAGMENT_INVERSE_SET);
-		temp.fragment = bpf->fragment->val;
-	}
-
-	if (bpf->src == NULL || bpf->dst == NULL) {
-		if (CHECK_FLAG(temp.flags, (MATCH_PORT_DST_SET | MATCH_PORT_SRC_SET)))
-			temp.type = IPSET_NET_PORT;
-		else
-			temp.type = IPSET_NET;
-	} else {
-		if (CHECK_FLAG(temp.flags, (MATCH_PORT_DST_SET | MATCH_PORT_SRC_SET)))
-			temp.type = IPSET_NET_PORT_NET;
-		else
-			temp.type = IPSET_NET_NET;
-	}
-	if (bpf->vrf_id == VRF_UNKNOWN) /* XXX case BGP destroy */
+	bgp_pbr_build_ipset_keys(bpf, &temp, &temp2);
+	/* The VRF may already be gone during BGP teardown. */
+	if (temp.vrf_id == VRF_UNKNOWN)
 		temp.vrf_id = VRF_DEFAULT;
-	else
-		temp.vrf_id = bpf->vrf_id;
-	bpme = &temp2;
-	bpm = &temp;
-	bpme->backpointer = bpm;
-	/* right now, a previous entry may already exist
-	 * flush previous entry if necessary
-	 */
-	bpmer.bpme_to_match = bpme;
+	temp2.backpointer = &temp;
+	bpmer.bpme_to_match = &temp2;
 	bpmer.bpme_found = NULL;
 	hash_walk(bgp->pbr_match_hash, bgp_pbr_get_remaining_entry, &bpmer);
 	if (bpmer.bpme_found) {
@@ -2191,9 +2178,6 @@ static void bgp_pbr_policyroute_add_to_zebra_unit(struct bgp *bgp,
 	struct bgp_pbr_action *bpa = NULL;
 	struct bgp_pbr_match_entry_remain bpmer;
 	struct bgp_pbr_rule_remain bprr;
-	struct bgp_pbr_range_port *src_port;
-	struct bgp_pbr_range_port *dst_port;
-	struct bgp_pbr_range_port *pkt_len;
 	struct bgp_pbr_rule pbr_rule;
 	struct bgp_pbr_rule *bpr;
 	bool bpr_found = false;
@@ -2202,9 +2186,6 @@ static void bgp_pbr_policyroute_add_to_zebra_unit(struct bgp *bgp,
 
 	if (!bpf)
 		return;
-	src_port = bpf->src_port;
-	dst_port = bpf->dst_port;
-	pkt_len = bpf->pkt_len;
 
 	if (BGP_DEBUG(zebra, ZEBRA))
 		bgp_pbr_dump_entry(bpf, true);
@@ -2306,77 +2287,8 @@ static void bgp_pbr_policyroute_add_to_zebra_unit(struct bgp *bgp,
 		}
 		return;
 	}
-	/* then look for bpm */
-	memset(&temp, 0, sizeof(temp));
-	temp.vrf_id = bpf->vrf_id;
-	temp.family = bpf->family;
-	if (bpf->src)
-		SET_FLAG(temp.flags, MATCH_IP_SRC_SET);
-	if (bpf->dst)
-		SET_FLAG(temp.flags, MATCH_IP_DST_SET);
 
-	if (src_port && (src_port->min_port || bpf->protocol == IPPROTO_ICMP)) {
-		if (bpf->protocol == IPPROTO_ICMP)
-			SET_FLAG(temp.flags, MATCH_ICMP_SET);
-		SET_FLAG(temp.flags, MATCH_PORT_SRC_SET);
-	}
-	if (dst_port && (dst_port->min_port || bpf->protocol == IPPROTO_ICMP)) {
-		if (bpf->protocol == IPPROTO_ICMP)
-			SET_FLAG(temp.flags, MATCH_ICMP_SET);
-		SET_FLAG(temp.flags, MATCH_PORT_DST_SET);
-	}
-	if (src_port && src_port->max_port)
-		SET_FLAG(temp.flags, MATCH_PORT_SRC_RANGE_SET);
-	if (dst_port && dst_port->max_port)
-		SET_FLAG(temp.flags, MATCH_PORT_DST_RANGE_SET);
-
-	if (bpf->src == NULL || bpf->dst == NULL) {
-		if (CHECK_FLAG(temp.flags, (MATCH_PORT_DST_SET | MATCH_PORT_SRC_SET)))
-			temp.type = IPSET_NET_PORT;
-		else
-			temp.type = IPSET_NET;
-	} else {
-		if (CHECK_FLAG(temp.flags, (MATCH_PORT_DST_SET | MATCH_PORT_SRC_SET)))
-			temp.type = IPSET_NET_PORT_NET;
-		else
-			temp.type = IPSET_NET_NET;
-	}
-	if (pkt_len) {
-		temp.pkt_len_min = pkt_len->min_port;
-		if (pkt_len->max_port)
-			temp.pkt_len_max = pkt_len->max_port;
-	} else if (bpf->pkt_len_val) {
-		if (bpf->pkt_len_val->mask)
-			SET_FLAG(temp.flags, MATCH_PKT_LEN_INVERSE_SET);
-		temp.pkt_len_min = bpf->pkt_len_val->val;
-	}
-	if (bpf->tcp_flags) {
-		temp.tcp_flags = bpf->tcp_flags->val;
-		temp.tcp_mask_flags = bpf->tcp_flags->mask;
-	}
-	if (bpf->dscp) {
-		if (bpf->dscp->mask)
-			SET_FLAG(temp.flags, MATCH_DSCP_INVERSE_SET);
-		else
-			SET_FLAG(temp.flags, MATCH_DSCP_SET);
-		temp.dscp_value = bpf->dscp->val;
-	}
-	if (bpf->flow_label) {
-		if (bpf->flow_label->mask)
-			SET_FLAG(temp.flags, MATCH_FLOW_LABEL_INVERSE_SET);
-		else
-			SET_FLAG(temp.flags, MATCH_FLOW_LABEL_SET);
-		temp.flow_label = bpf->flow_label->val;
-	}
-	if (bpf->fragment) {
-		if (bpf->fragment->mask)
-			SET_FLAG(temp.flags, MATCH_FRAGMENT_INVERSE_SET);
-		temp.fragment = bpf->fragment->val;
-	}
-	if (bpf->protocol) {
-		temp.protocol = bpf->protocol;
-		SET_FLAG(temp.flags, MATCH_PROTOCOL_SET);
-	}
+	bgp_pbr_build_ipset_keys(bpf, &temp, &temp2);
 	temp.action = bpa;
 	bpm = hash_get(bgp->pbr_match_hash, &temp,
 		       bgp_pbr_match_alloc_intern);
@@ -2400,20 +2312,6 @@ static void bgp_pbr_policyroute_add_to_zebra_unit(struct bgp *bgp,
 		bpm->install_iptable_in_progress = false;
 	}
 
-	memset(&temp2, 0, sizeof(temp2));
-	if (bpf->src)
-		prefix_copy(&temp2.src, bpf->src);
-	else
-		temp2.src.family = bpf->family;
-	if (bpf->dst)
-		prefix_copy(&temp2.dst, bpf->dst);
-	else
-		temp2.dst.family = bpf->family;
-	temp2.src_port_min = src_port ? src_port->min_port : 0;
-	temp2.dst_port_min = dst_port ? dst_port->min_port : 0;
-	temp2.src_port_max = src_port ? src_port->max_port : 0;
-	temp2.dst_port_max = dst_port ? dst_port->max_port : 0;
-	temp2.proto = bpf->protocol;
 	bpme = hash_get(bpm->entry_hash, &temp2,
 			bgp_pbr_match_entry_alloc_intern);
 	if (bpme->unique == 0) {
