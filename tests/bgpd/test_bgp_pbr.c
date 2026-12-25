@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * BGP Flowspec PBR: policy-route debug output and ICMP enumeration.
+ * BGP Flowspec PBR: policy-route debug output, ICMP enumeration and withdrawal.
  *
  * bgp_pbr_dump_entry() runs with "debug bgp zebra" for every Flowspec
  * policy route installed or removed. It builds the match description in a
@@ -254,7 +254,7 @@ static const struct tcase tcases[] = {
 	  .proto = "",
 	  .match = "",
 	  .match_len = 0 },
-	{ .description = "TCP flags set the protocol to TCP",
+	{ .description = "TCP flags imply TCP only in debug output",
 	  .kind = CORNER,
 	  .add = true,
 	  .tcp_flags = { true, 2, 2 },
@@ -339,6 +339,10 @@ static int run_case(const struct tcase *tc)
 
 	captured[0] = '\0';
 	bgp_pbr_dump_entry(tc->null_filter ? NULL : &bpf, tc->add);
+	if (bpf.protocol != tc->protocol) {
+		printf("    filter protocol changed from %u to %u\n", tc->protocol, bpf.protocol);
+		return EXIT_MISMATCH;
+	}
 
 	expected_line(tc, expected, sizeof(expected));
 	printf("    got: \"%s\"\n", captured);
@@ -505,6 +509,47 @@ static bool run_icmp_case(const struct icmp_case *tc)
 	return true;
 }
 
+static bool test_protocol_withdrawal(void)
+{
+	static struct bgp bgp;
+	struct bgp_path_info tcp_path = {}, udp_path = {};
+	struct nexthop nh = { .type = NEXTHOP_TYPE_BLACKHOLE };
+	struct prefix src;
+	struct bgp_pbr_filter tcp = {
+		.type = BGP_PBR_IPSET, .family = AF_INET, .src = &src, .protocol = IPPROTO_TCP
+	};
+	struct bgp_pbr_filter udp = tcp;
+	struct list *matches;
+	struct bgp_pbr_match *remaining;
+	unsigned long installed, after_tcp, after_udp;
+	bool udp_only;
+
+	udp.protocol = IPPROTO_UDP;
+	str2prefix("192.0.2.0/24", &src);
+	bgp_pbr_init(&bgp);
+	bgp_pbr_policyroute_add_to_zebra_unit(&bgp, &tcp_path, &tcp, &nh, NULL);
+	bgp_pbr_policyroute_add_to_zebra_unit(&bgp, &udp_path, &udp, &nh, NULL);
+	installed = hashcount(bgp.pbr_match_hash);
+
+	bgp_pbr_policyroute_remove_from_zebra_unit(&bgp, &tcp_path, &tcp);
+	matches = hash_to_list(bgp.pbr_match_hash);
+	after_tcp = listcount(matches);
+	remaining = listnode_head(matches);
+	udp_only = after_tcp == 1 && remaining->protocol == IPPROTO_UDP;
+	list_delete(&matches);
+
+	bgp_pbr_policyroute_remove_from_zebra_unit(&bgp, &udp_path, &udp);
+	after_udp = hashcount(bgp.pbr_match_hash);
+	bgp_pbr_cleanup(&bgp);
+
+	if (installed == 2 && udp_only && after_udp == 0)
+		return true;
+
+	printf("    ipsets after add, TCP and UDP withdrawal: %lu, %lu, %lu (expected 2, 1, 0)\n",
+	       installed, after_tcp, after_udp);
+	return false;
+}
+
 /* waitpid(), retried if a signal interrupts it */
 static int wait_child(pid_t pid, int *status)
 {
@@ -519,6 +564,7 @@ static int wait_child(pid_t pid, int *status)
 int main(int argc, char **argv)
 {
 	int failures = 0;
+	bool ok;
 
 	printf("BGP Flowspec PBR tests\n\n");
 
@@ -568,14 +614,20 @@ int main(int argc, char **argv)
 
 	for (size_t i = 0; i < array_size(icmp_cases); i++) {
 		const struct icmp_case *tc = &icmp_cases[i];
-		bool ok = run_icmp_case(tc);
 
+		ok = run_icmp_case(tc);
 		printf("[%-8s] %s ... %s\n", kind2str[tc->kind], tc->description,
 		       ok ? "OK" : "failed");
 		if (!ok)
 			failures++;
 	}
 
-	printf("\n%d of %zu cases failed\n", failures, array_size(tcases) + array_size(icmp_cases));
+	ok = test_protocol_withdrawal();
+	printf("[positive] TCP withdrawal leaves UDP ... %s\n", ok ? "OK" : "failed");
+	if (!ok)
+		failures++;
+
+	printf("\n%d of %zu cases failed\n", failures,
+	       array_size(tcases) + array_size(icmp_cases) + 1);
 	return failures ? 1 : 0;
 }
