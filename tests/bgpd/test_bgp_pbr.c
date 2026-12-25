@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * BGP Flowspec PBR: policy-route debug output, ICMP enumeration and withdrawal.
+ * BGP Flowspec PBR debug output, ICMP expansion and withdrawal.
  *
- * bgp_pbr_dump_entry() runs with "debug bgp zebra" for every Flowspec
- * policy route installed or removed. It builds the match description in a
- * fixed buffer from peer-supplied values (ports, packet length, TCP flags,
- * DSCP, flow label); the description must never overrun that buffer and
- * must show every field.
- *
- * bgp_pbr.c is included so the static function can be called directly, and
- * zlog_debug() is redirected to capture the message. Each dump case runs in a
- * child process so that a crash fails only that case.
+ * Include bgp_pbr.c to capture debug output and stub Zebra sends.
+ * Run each dump case in a child process to isolate crashes.
  */
 
 #include <zebra.h>
@@ -55,27 +48,63 @@ struct icmp_entry {
 	uint8_t dscp;
 };
 
-static struct icmp_entry entries[4];
+struct sent_entry {
+	uint16_t src_min, src_max, dst_min, dst_max;
+	uint8_t protocol, dscp;
+};
+
+static struct sent_entry entries[4];
 static size_t nentries;
+
+static struct sent_entry entry_values(const struct bgp_pbr_match_entry *entry)
+{
+	return (struct sent_entry){
+		.src_min = entry->src_port_min,
+		.src_max = entry->src_port_max,
+		.dst_min = entry->dst_port_min,
+		.dst_max = entry->dst_port_max,
+		.protocol = entry->proto,
+		.dscp = entry->backpointer->dscp_value,
+	};
+}
+
+/* Record the action reference count at each Zebra delete. */
+static char removals[128];
+
+static void record_removal(const char *what, const struct bgp_pbr_action *action)
+{
+	char event[32];
+
+	snprintfrr(event, sizeof(event), "%s(%u) ", what, action->refcnt);
+	strlcat(removals, event, sizeof(removals));
+}
 
 static void record_entry(struct bgp_pbr_match_entry *entry, bool install)
 {
-	if (!install)
+	if (!install) {
+		record_removal("entry", entry->backpointer->action);
 		return;
+	}
 
 	if (nentries < array_size(entries))
-		entries[nentries] = (struct icmp_entry){
-			.type = entry->src_port_min,
-			.type_max = entry->src_port_max,
-			.code = entry->dst_port_min,
-			.code_max = entry->dst_port_max,
-			.dscp = entry->backpointer->dscp_value,
-		};
+		entries[nentries] = entry_values(entry);
 	nentries++;
 }
 
-#define bgp_send_pbr_ipset_match(match, install)     ((void)0)
-#define bgp_send_pbr_iptable(action, match, install) ((void)0)
+static void record_set(struct bgp_pbr_match *match, bool install)
+{
+	if (!install)
+		record_removal("set", match->action);
+}
+
+static void record_table(struct bgp_pbr_action *action, struct bgp_pbr_match *match, bool install)
+{
+	if (!install)
+		record_removal("table", action);
+}
+
+#define bgp_send_pbr_ipset_match		     record_set
+#define bgp_send_pbr_iptable			     record_table
 #define bgp_send_pbr_ipset_entry_match		     record_entry
 #undef zlog_debug
 #define zlog_debug test_zlog_debug
@@ -450,6 +479,389 @@ static const struct icmp_case icmp_cases[] = {
 		    .icmp_code = { EQ(1), EQ(2) } } },
 };
 #undef ICMP_RANGE
+
+static int hash_alloc_walk(void *arg, struct memgroup *mg, struct memtype *mt)
+{
+	if (!mt || strcmp(mt->name, "Hash"))
+		return 0;
+
+	*(size_t *)arg = mtype_stats_alloc(mt);
+	return 1;
+}
+
+/* LeakSanitizer misses a lost hash: lib/hash.c keeps every hash on a list. */
+static size_t hash_allocs(void)
+{
+	size_t count = 0;
+
+	if (!qmem_walk(hash_alloc_walk, &count)) {
+		fprintf(stderr, "Hash allocation counter not found\n");
+		exit(EXIT_FAILURE);
+	}
+	return count;
+}
+
+static bool check_hash_allocs(size_t before)
+{
+	size_t after = hash_allocs();
+
+	if (after == before)
+		return true;
+
+	printf("    hash allocations before: %zu, after: %zu\n", before, after);
+	return false;
+}
+
+static bool prepare_drop_rule(struct bgp_pbr_entry_main *api)
+{
+	api->type = BGP_PBR_IPSET;
+	api->afi = AFI_IP;
+	api->match_bitmask = PREFIX_SRC_PRESENT;
+	str2prefix("192.0.2.0/24", &api->src_prefix);
+	api->action_num = 1;
+	api->actions[0].action = ACTION_TRAFFICRATE; /* zero rate means drop */
+	return bgp_pbr_validate_policy_route(api);
+}
+
+/* Every row installs these three rules for one prefix, then withdraws some. */
+enum rule { RULE_ANY, RULE_TCP, RULE_UDP, RULE_COUNT };
+static const char *const rule2str[] = { "any", "TCP", "UDP" };
+static const uint8_t rule2proto[] = { 0, IPPROTO_TCP, IPPROTO_UDP };
+
+struct protocol_case {
+	const char *description;
+	enum kind kind;
+	enum rule withdraw[RULE_COUNT];
+	size_t nwithdraw;
+	unsigned int expected[RULE_COUNT]; /* entries per protocol */
+};
+
+static const struct protocol_case protocol_cases[] = {
+	{ .description = "TCP withdrawal leaves UDP and any protocol",
+	  .kind = POSITIVE,
+	  .withdraw = { RULE_TCP },
+	  .nwithdraw = 1,
+	  .expected = { [RULE_ANY] = 1, [RULE_UDP] = 1 } },
+	{ .description = "UDP withdrawal leaves TCP and any protocol",
+	  .kind = POSITIVE,
+	  .withdraw = { RULE_UDP },
+	  .nwithdraw = 1,
+	  .expected = { [RULE_ANY] = 1, [RULE_TCP] = 1 } },
+	{ .description = "any-protocol withdrawal leaves TCP and UDP",
+	  .kind = POSITIVE,
+	  .withdraw = { RULE_ANY },
+	  .nwithdraw = 1,
+	  .expected = { [RULE_TCP] = 1, [RULE_UDP] = 1 } },
+	{ .description = "withdrawing all three rules leaves nothing",
+	  .kind = BOUNDARY,
+	  .withdraw = { RULE_ANY, RULE_TCP, RULE_UDP },
+	  .nwithdraw = 3 },
+	{ .description = "a repeated TCP withdrawal removes nothing more",
+	  .kind = CORNER,
+	  .withdraw = { RULE_TCP, RULE_TCP },
+	  .nwithdraw = 2,
+	  .expected = { [RULE_ANY] = 1, [RULE_UDP] = 1 } },
+};
+
+static bool check_rules(struct bgp *bgp, const char *stage, const unsigned int *expected)
+{
+	struct list *matches = hash_to_list(bgp->pbr_match_hash);
+	struct bgp_pbr_match *match;
+	struct listnode *node;
+	unsigned int count[RULE_COUNT] = {};
+	bool ok = true;
+
+	for (ALL_LIST_ELEMENTS_RO(matches, node, match)) {
+		size_t r;
+
+		for (r = 0; r < RULE_COUNT; r++)
+			if (match->protocol == rule2proto[r])
+				break;
+		if (r == RULE_COUNT) {
+			printf("    %s: unexpected protocol %u\n", stage, match->protocol);
+			ok = false;
+			continue;
+		}
+		count[r]++;
+		if (hashcount(match->entry_hash) != expected[r]) {
+			printf("    %s: %s has %lu entries, expected %u\n", stage, rule2str[r],
+			       hashcount(match->entry_hash), expected[r]);
+			ok = false;
+		}
+	}
+	list_delete(&matches);
+
+	for (size_t r = 0; r < RULE_COUNT; r++)
+		if (count[r] != !!expected[r]) {
+			printf("    %s: got %u %s rules, expected %d\n", stage, count[r],
+			       rule2str[r], !!expected[r]);
+			ok = false;
+		}
+	return ok;
+}
+
+static bool run_protocol_case(const struct protocol_case *tc)
+{
+	static struct bgp bgp;
+	struct bgp_pbr_entry_main api[RULE_COUNT] = {
+		[RULE_TCP] = { .match_protocol_num = 1, .protocol = { EQ(IPPROTO_TCP) } },
+		[RULE_UDP] = { .match_protocol_num = 1, .protocol = { EQ(IPPROTO_UDP) } },
+	};
+	struct bgp_path_info path[RULE_COUNT] = {};
+	static const unsigned int all[RULE_COUNT] = { 1, 1, 1 };
+	size_t hashes = hash_allocs();
+	unsigned long leftover;
+	bool ok;
+
+	for (size_t r = 0; r < RULE_COUNT; r++) {
+		api[r].match_dscp_num = 1;
+		api[r].dscp[0] = (struct bgp_pbr_match_val)EQ(10);
+		if (!prepare_drop_rule(&api[r])) {
+			printf("    %s rule rejected\n", rule2str[r]);
+			return false;
+		}
+	}
+
+	bgp_pbr_init(&bgp);
+	for (size_t r = 0; r < RULE_COUNT; r++)
+		bgp_pbr_handle_entry(&bgp, &path[r], &api[r], true);
+	ok = check_rules(&bgp, "after install", all);
+	for (size_t i = 0; i < tc->nwithdraw; i++)
+		bgp_pbr_handle_entry(&bgp, &path[tc->withdraw[i]], &api[tc->withdraw[i]], false);
+	if (!check_rules(&bgp, "after withdrawal", tc->expected))
+		ok = false;
+
+	for (size_t r = 0; r < RULE_COUNT; r++)
+		bgp_pbr_handle_entry(&bgp, &path[r], &api[r], false);
+	leftover = hashcount(bgp.pbr_match_hash);
+	bgp_pbr_cleanup(&bgp);
+
+	if (leftover) {
+		printf("    teardown: %lu ipsets remaining\n", leftover);
+		ok = false;
+	}
+	if (!check_hash_allocs(hashes))
+		ok = false;
+	return ok;
+}
+
+struct port_case {
+	const char *description;
+	enum kind kind;
+	enum rule protocol;
+	struct bgp_pbr_match_val src[2];
+	uint8_t nsrc;
+	struct bgp_pbr_match_val dst[2];
+	uint8_t ndst;
+	struct sent_entry expected;
+	enum rule sibling;
+	uint16_t sibling_max;
+};
+
+#define LE(v)                                                                                     \
+	{ .value = (v),                                                                           \
+	  .compare_operator = OPERATOR_COMPARE_LESS_THAN | OPERATOR_COMPARE_EQUAL_TO }
+#define LT(v) { .value = (v), .compare_operator = OPERATOR_COMPARE_LESS_THAN }
+#define GE(v)                                                                                     \
+	{ .value = (v),                                                                           \
+	  .compare_operator = OPERATOR_COMPARE_GREATER_THAN | OPERATOR_COMPARE_EQUAL_TO }
+
+static const struct port_case port_cases[] = {
+	{ "withdraw TCP source port 443", POSITIVE, RULE_TCP, .src = { EQ(443) }, .nsrc = 1,
+	  .expected = { .src_min = 443 } },
+	{ "withdraw TCP source port up to 443", BOUNDARY, RULE_TCP, .src = { LE(443) }, .nsrc = 1,
+	  .expected = { .src_max = 443 } },
+	{ "withdraw TCP destination port 443", POSITIVE, RULE_TCP, .dst = { EQ(443) }, .ndst = 1,
+	  .expected = { .dst_min = 443 } },
+	{ "withdraw TCP destination port up to 443", BOUNDARY, RULE_TCP, .dst = { LE(443) },
+	  .ndst = 1, .expected = { .dst_max = 443 } },
+	{ "withdraw source port 443 without a protocol", POSITIVE, RULE_ANY, .src = { EQ(443) },
+	  .nsrc = 1, .expected = { .src_min = 443 } },
+	{ "withdraw source port up to 443 without a protocol", BOUNDARY, RULE_ANY,
+	  .src = { LE(443) }, .nsrc = 1, .expected = { .src_max = 443 } },
+	{ "withdraw destination port 443 without a protocol", POSITIVE, RULE_ANY,
+	  .dst = { EQ(443) }, .ndst = 1, .expected = { .dst_min = 443 } },
+	{ "withdraw destination port up to 443 without a protocol", BOUNDARY, RULE_ANY,
+	  .dst = { LE(443) }, .ndst = 1, .expected = { .dst_max = 443 } },
+	{ "withdraw TCP destination ports 80 to 443", POSITIVE, RULE_TCP,
+	  .dst = { GE(80), LE(443) }, .ndst = 2, .expected = { .dst_min = 80, .dst_max = 443 } },
+	{ "withdraw TCP destination ports from 443", BOUNDARY, RULE_TCP, .dst = { GE(443) },
+	  .ndst = 1, .expected = { .dst_min = 443 } },
+	{ "withdraw TCP destination ports below 444", BOUNDARY, RULE_TCP, .dst = { LT(444) },
+	  .ndst = 1, .expected = { .dst_max = 443 } },
+	{ "withdrawing TCP ports up to 443 leaves TCP ports up to 80", CORNER, RULE_TCP,
+	  .dst = { LE(443) }, .ndst = 1, .expected = { .dst_max = 443 }, .sibling = RULE_TCP,
+	  .sibling_max = 80 },
+	{ "withdrawing TCP ports up to 443 leaves UDP ports up to 443", NEGATIVE, RULE_TCP,
+	  .dst = { LE(443) }, .ndst = 1, .expected = { .dst_max = 443 }, .sibling = RULE_UDP,
+	  .sibling_max = 443 },
+};
+
+static bool check_ports(struct sent_entry got, struct sent_entry want)
+{
+	if (got.protocol == want.protocol && got.src_min == want.src_min &&
+	    got.src_max == want.src_max && got.dst_min == want.dst_min &&
+	    got.dst_max == want.dst_max)
+		return true;
+
+	printf("    got proto %u %u:%u -> %u:%u, expected proto %u %u:%u -> %u:%u\n", got.protocol,
+	       got.src_min, got.src_max, got.dst_min, got.dst_max, want.protocol, want.src_min,
+	       want.src_max, want.dst_min, want.dst_max);
+	return false;
+}
+
+static void *only_item(struct hash *hash)
+{
+	struct list *items;
+	void *item;
+
+	if (hashcount(hash) != 1)
+		return NULL;
+	items = hash_to_list(hash);
+	item = listgetdata(listhead(items));
+	list_delete(&items);
+	return item;
+}
+
+static bool run_port_case(const struct port_case *tc)
+{
+	static struct bgp bgp;
+	struct bgp_path_info path[2] = {};
+	struct bgp_pbr_entry_main api[2] = {};
+	struct sent_entry expected[] = { tc->expected, { .dst_max = tc->sibling_max } };
+	const enum rule rules[] = { tc->protocol, tc->sibling };
+	size_t nrules = tc->sibling_max ? 2 : 1;
+	unsigned int installed[RULE_COUNT] = {};
+	size_t hashes = hash_allocs();
+	bool ok;
+
+	api[0].match_src_port_num = tc->nsrc;
+	memcpy(api[0].src_port, tc->src, sizeof(tc->src));
+	api[0].match_dst_port_num = tc->ndst;
+	memcpy(api[0].dst_port, tc->dst, sizeof(tc->dst));
+	api[1].match_dst_port_num = 1;
+	api[1].dst_port[0] = (struct bgp_pbr_match_val)LE(expected[1].dst_max);
+	for (size_t i = 0; i < nrules; i++) {
+		installed[rules[i]]++;
+		expected[i].protocol = rule2proto[rules[i]];
+		api[i].match_protocol_num = expected[i].protocol != 0;
+		api[i].protocol[0] = (struct bgp_pbr_match_val)EQ(expected[i].protocol);
+		if (!prepare_drop_rule(&api[i])) {
+			printf("    rule rejected\n");
+			return false;
+		}
+	}
+
+	nentries = 0;
+	bgp_pbr_init(&bgp);
+	for (size_t i = 0; i < nrules; i++)
+		bgp_pbr_handle_entry(&bgp, &path[i], &api[i], true);
+	ok = nentries == nrules;
+	if (!ok)
+		printf("    sent %zu entries, expected %zu\n", nentries, nrules);
+	for (size_t i = 0; i < nrules && ok; i++)
+		ok = check_ports(entries[i], expected[i]);
+
+	if (!check_rules(&bgp, "after install", installed))
+		ok = false;
+
+	bgp_pbr_handle_entry(&bgp, &path[0], &api[0], false);
+	if (nrules == 2) {
+		struct bgp_pbr_match *match = only_item(bgp.pbr_match_hash);
+		struct bgp_pbr_match_entry *entry = match ? only_item(match->entry_hash) : NULL;
+
+		if (!entry || match->protocol != expected[1].protocol ||
+		    !check_ports(entry_values(entry), expected[1])) {
+			printf("    expected only the second range to remain\n");
+			ok = false;
+		}
+		bgp_pbr_handle_entry(&bgp, &path[1], &api[1], false);
+	}
+	if (hashcount(bgp.pbr_match_hash)) {
+		printf("    ipsets remaining after withdrawal\n");
+		ok = false;
+	}
+	bgp_pbr_cleanup(&bgp);
+	return check_hash_allocs(hashes) && ok;
+}
+
+static bool run_cleanup_case(bool bulk)
+{
+	static struct bgp bgp;
+	struct bgp_pbr_entry_main api[2] = {};
+	struct bgp_path_info path[2] = {};
+	struct bgp_path_info_extra extra[2] = {};
+	struct bgp_path_info_extra_fs fs[2] = {};
+	struct bgp_pbr_match *match;
+	struct bgp_pbr_match_entry *entry;
+	struct list *items;
+	struct listnode *node;
+	size_t hashes = hash_allocs();
+	bool ok = true;
+
+	for (size_t i = 0; i < array_size(api); i++) {
+		api[i].match_protocol_num = 1;
+		api[i].protocol[0] = (struct bgp_pbr_match_val)EQ(IPPROTO_TCP);
+		api[i].match_dst_port_num = 1;
+		api[i].dst_port[0] = (struct bgp_pbr_match_val)EQ(80 + i);
+		if (!prepare_drop_rule(&api[i]))
+			return false;
+		path[i].extra = &extra[i];
+		extra[i].flowspec = &fs[i];
+	}
+
+	nentries = 0;
+	removals[0] = '\0';
+	bgp_pbr_init(&bgp);
+	for (size_t i = 0; i < array_size(api); i++)
+		bgp_pbr_handle_entry(&bgp, &path[i], &api[i], true);
+	match = only_item(bgp.pbr_match_hash);
+	if (!match || hashcount(match->entry_hash) != 2 || match->action->refcnt) {
+		printf("    expected one ipset with two pending entries\n");
+		bgp_pbr_cleanup(&bgp);
+		return false;
+	}
+
+	/* Mirror Zebra acknowledgments for the set, its entries and one table rule. */
+	match->installed = true;
+	match->installed_in_iptable = true;
+	match->action->refcnt++;
+	items = hash_to_list(match->entry_hash);
+	for (ALL_LIST_ELEMENTS_RO(items, node, entry)) {
+		struct bgp_path_info *pi = entry->path;
+
+		entry->installed = true;
+		listnode_add_force(&pi->extra->flowspec->bgp_fs_pbr, entry);
+	}
+	list_delete(&items);
+
+	if (!bulk) {
+		bgp_pbr_handle_entry(&bgp, &path[0], &api[0], false);
+		if (strcmp(removals, "entry(1) ") || only_item(bgp.pbr_match_hash) != match ||
+		    hashcount(match->entry_hash) != 1 || match->action->refcnt != 1 ||
+		    listcount(fs[0].bgp_fs_pbr) || listcount(fs[1].bgp_fs_pbr) != 1) {
+			printf("    first withdrawal: %s\n", removals);
+			ok = false;
+		}
+		bgp_pbr_handle_entry(&bgp, &path[1], &api[1], false);
+		if (hashcount(bgp.pbr_match_hash) || listcount(fs[1].bgp_fs_pbr)) {
+			printf("    last withdrawal left an ipset or a path link\n");
+			ok = false;
+		}
+	}
+	bgp_pbr_cleanup(&bgp);
+	for (size_t i = 0; i < array_size(fs); i++)
+		list_delete(&fs[i].bgp_fs_pbr);
+	if (strcmp(removals, "entry(1) entry(1) table(1) set(0) ")) {
+		printf("    unexpected removals: %s\n", removals);
+		ok = false;
+	}
+	return check_hash_allocs(hashes) && ok;
+}
+
+#undef LE
+#undef LT
+#undef GE
 #undef EQ
 
 static bool run_icmp_case(const struct icmp_case *tc)
@@ -457,14 +869,10 @@ static bool run_icmp_case(const struct icmp_case *tc)
 	static struct bgp bgp;
 	struct bgp_path_info path = {};
 	struct bgp_pbr_entry_main api = tc->rule;
+	unsigned long leftover;
+	size_t hashes = hash_allocs();
 
-	api.type = BGP_PBR_IPSET;
-	api.afi = AFI_IP;
-	api.match_bitmask = PREFIX_SRC_PRESENT;
-	str2prefix("192.0.2.0/24", &api.src_prefix);
-	api.action_num = 1;
-	api.actions[0].action = ACTION_TRAFFICRATE; /* zero rate means drop */
-	if (bgp_pbr_validate_policy_route(&api) == tc->rejected) {
+	if (prepare_drop_rule(&api) == tc->rejected) {
 		printf("    rule %s\n", tc->rejected ? "accepted" : "rejected");
 		return false;
 	}
@@ -474,8 +882,16 @@ static bool run_icmp_case(const struct icmp_case *tc)
 	nentries = 0;
 	bgp_pbr_init(&bgp);
 	bgp_pbr_handle_entry(&bgp, &path, &api, true);
+	bgp_pbr_handle_entry(&bgp, &path, &api, false);
+	leftover = hashcount(bgp.pbr_match_hash);
 	bgp_pbr_cleanup(&bgp);
 
+	if (leftover) {
+		printf("    ipsets remaining after withdrawal: %lu\n", leftover);
+		return false;
+	}
+	if (!check_hash_allocs(hashes))
+		return false;
 	if (nentries != tc->count) {
 		printf("    got %zu entries, expected %zu\n", nentries, tc->count);
 		return false;
@@ -486,10 +902,10 @@ static bool run_icmp_case(const struct icmp_case *tc)
 		unsigned int matches = 0;
 
 		for (size_t j = 0; j < nentries; j++) {
-			const struct icmp_entry *got = &entries[j];
+			const struct sent_entry *got = &entries[j];
 
-			if (got->type == want->type && got->type_max == want->type_max &&
-			    got->code == want->code && got->code_max == want->code_max &&
+			if (got->src_min == want->type && got->src_max == want->type_max &&
+			    got->dst_min == want->code && got->dst_max == want->code_max &&
 			    got->dscp == want->dscp)
 				matches++;
 		}
@@ -498,15 +914,59 @@ static bool run_icmp_case(const struct icmp_case *tc)
 			       want->type, want->type_max, want->code, want->code_max, want->dscp,
 			       matches);
 			for (size_t j = 0; j < nentries; j++) {
-				const struct icmp_entry *got = &entries[j];
+				const struct sent_entry *got = &entries[j];
 
-				printf("    sent type %u:%u code %u:%u DSCP %u\n", got->type,
-				       got->type_max, got->code, got->code_max, got->dscp);
+				printf("    sent type %u:%u code %u:%u DSCP %u\n", got->src_min,
+				       got->src_max, got->dst_min, got->dst_max, got->dscp);
 			}
 			return false;
 		}
 	}
 	return true;
+}
+
+struct debug_case {
+	const char *description;
+	bool add, withdraw;
+};
+
+static const struct debug_case debug_cases[] = {
+	{ "TCP flags with Zebra debugging off", false, false },
+	{ "TCP flags with Zebra debugging on", true, true },
+	{ "TCP flags with Zebra debugging enabled before withdrawal", false, true },
+	{ "TCP flags with Zebra debugging disabled before withdrawal", true, false },
+};
+
+static bool run_debug_case(const struct debug_case *tc)
+{
+	static struct bgp bgp;
+	static const unsigned int installed[RULE_COUNT] = { [RULE_ANY] = 1 };
+	static const unsigned int empty[RULE_COUNT] = {};
+	struct bgp_pbr_entry_main api = {
+		.match_tcpflags_num = 1,
+		.tcpflags = { { .value = 2, .compare_operator = OPERATOR_COMPARE_EXACT_MATCH } },
+	};
+	struct bgp_path_info path = {};
+	unsigned long saved = term_bgp_debug_zebra;
+	size_t hashes = hash_allocs();
+	bool ok;
+
+	if (!prepare_drop_rule(&api)) {
+		printf("    TCP flags rule rejected\n");
+		return false;
+	}
+
+	bgp_pbr_init(&bgp);
+	term_bgp_debug_zebra = tc->add ? BGP_DEBUG_ZEBRA : 0;
+	bgp_pbr_handle_entry(&bgp, &path, &api, true);
+	ok = check_rules(&bgp, "after install", installed);
+	term_bgp_debug_zebra = tc->withdraw ? BGP_DEBUG_ZEBRA : 0;
+	bgp_pbr_handle_entry(&bgp, &path, &api, false);
+	term_bgp_debug_zebra = saved;
+	if (!check_rules(&bgp, "after withdrawal", empty))
+		ok = false;
+	bgp_pbr_cleanup(&bgp);
+	return check_hash_allocs(hashes) && ok;
 }
 
 static bool test_protocol_withdrawal(void)
@@ -563,6 +1023,10 @@ static int wait_child(pid_t pid, int *status)
 
 int main(int argc, char **argv)
 {
+	static const char *const cleanup_cases[] = {
+		"withdraw installed entries individually",
+		"clean up installed entries in bulk",
+	};
 	int failures = 0;
 	bool ok;
 
@@ -622,12 +1086,52 @@ int main(int argc, char **argv)
 			failures++;
 	}
 
+	for (size_t i = 0; i < array_size(protocol_cases); i++) {
+		const struct protocol_case *tc = &protocol_cases[i];
+
+		ok = run_protocol_case(tc);
+		printf("[%-8s] %s ... %s\n", kind2str[tc->kind], tc->description,
+		       ok ? "OK" : "failed");
+		if (!ok)
+			failures++;
+	}
+
+	for (size_t i = 0; i < array_size(port_cases); i++) {
+		const struct port_case *tc = &port_cases[i];
+
+		ok = run_port_case(tc);
+		printf("[%-8s] %s ... %s\n", kind2str[tc->kind], tc->description,
+		       ok ? "OK" : "failed");
+		if (!ok)
+			failures++;
+	}
+
+	for (size_t i = 0; i < array_size(debug_cases); i++) {
+		const struct debug_case *tc = &debug_cases[i];
+
+		ok = run_debug_case(tc);
+		printf("[%-8s] %s ... %s\n", kind2str[CORNER], tc->description,
+		       ok ? "OK" : "failed");
+		if (!ok)
+			failures++;
+	}
+
+	for (size_t i = 0; i < array_size(cleanup_cases); i++) {
+		ok = run_cleanup_case(i == 1);
+		printf("[%-8s] %s ... %s\n", kind2str[POSITIVE], cleanup_cases[i],
+		       ok ? "OK" : "failed");
+		if (!ok)
+			failures++;
+	}
+
 	ok = test_protocol_withdrawal();
 	printf("[positive] TCP withdrawal leaves UDP ... %s\n", ok ? "OK" : "failed");
 	if (!ok)
 		failures++;
 
 	printf("\n%d of %zu cases failed\n", failures,
-	       array_size(tcases) + array_size(icmp_cases) + 1);
+	       array_size(tcases) + array_size(icmp_cases) + array_size(protocol_cases) +
+		       array_size(port_cases) + array_size(debug_cases) +
+		       array_size(cleanup_cases) + 1);
 	return failures ? 1 : 0;
 }
