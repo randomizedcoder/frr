@@ -424,6 +424,22 @@ static const struct icmp_case icmp_cases[] = {
 		    .icmp_code = { EQ(1), EQ(2) } } },
 };
 
+static int hash_alloc_walk(void *arg, struct memgroup *mg, struct memtype *mt)
+{
+	if (mt && !strcmp(mt->name, "Hash"))
+		*(size_t *)arg = mtype_stats_alloc(mt);
+	return 0;
+}
+
+/* LeakSanitizer misses a lost hash: lib/hash.c keeps every hash on a list. */
+static size_t hash_allocs(void)
+{
+	size_t count = 0;
+
+	qmem_walk(hash_alloc_walk, &count);
+	return count;
+}
+
 static bool prepare_drop_rule(struct bgp_pbr_entry_main *api)
 {
 	api->type = BGP_PBR_IPSET;
@@ -482,6 +498,7 @@ static bool run_icmp_case(const struct icmp_case *tc)
 	struct bgp_path_info path = {};
 	struct bgp_pbr_entry_main api = tc->rule;
 	unsigned long leftover;
+	size_t hashes = hash_allocs();
 
 	if (prepare_drop_rule(&api) == tc->rejected) {
 		printf("    rule %s\n", tc->rejected ? "accepted" : "rejected");
@@ -499,6 +516,10 @@ static bool run_icmp_case(const struct icmp_case *tc)
 
 	if (leftover) {
 		printf("    ipsets remaining after withdrawal: %lu\n", leftover);
+		return false;
+	}
+	if (hash_allocs() != hashes) {
+		printf("    hash allocations leaked: %zu\n", hash_allocs() - hashes);
 		return false;
 	}
 	if (nentries != tc->count) {
