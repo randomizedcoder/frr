@@ -442,9 +442,11 @@ static const struct icmp_case icmp_cases[] = {
 
 static int hash_alloc_walk(void *arg, struct memgroup *mg, struct memtype *mt)
 {
-	if (mt && !strcmp(mt->name, "Hash"))
-		*(size_t *)arg = mtype_stats_alloc(mt);
-	return 0;
+	if (!mt || strcmp(mt->name, "Hash"))
+		return 0;
+
+	*(size_t *)arg = mtype_stats_alloc(mt);
+	return 1;
 }
 
 /* LeakSanitizer misses a lost hash: lib/hash.c keeps every hash on a list. */
@@ -452,8 +454,22 @@ static size_t hash_allocs(void)
 {
 	size_t count = 0;
 
-	qmem_walk(hash_alloc_walk, &count);
+	if (!qmem_walk(hash_alloc_walk, &count)) {
+		fprintf(stderr, "Hash allocation counter not found\n");
+		exit(EXIT_FAILURE);
+	}
 	return count;
+}
+
+static bool check_hash_allocs(size_t before)
+{
+	size_t after = hash_allocs();
+
+	if (after == before)
+		return true;
+
+	printf("    hash allocations before: %zu, after: %zu\n", before, after);
+	return false;
 }
 
 static bool prepare_drop_rule(struct bgp_pbr_entry_main *api)
@@ -582,10 +598,8 @@ static bool run_protocol_case(const struct protocol_case *tc)
 		printf("    teardown: %lu ipsets remaining\n", leftover);
 		ok = false;
 	}
-	if (hash_allocs() != hashes) {
-		printf("    hash allocations leaked: %zu\n", hash_allocs() - hashes);
+	if (!check_hash_allocs(hashes))
 		ok = false;
-	}
 	return ok;
 }
 #undef EQ
@@ -616,10 +630,8 @@ static bool run_icmp_case(const struct icmp_case *tc)
 		printf("    ipsets remaining after withdrawal: %lu\n", leftover);
 		return false;
 	}
-	if (hash_allocs() != hashes) {
-		printf("    hash allocations leaked: %zu\n", hash_allocs() - hashes);
+	if (!check_hash_allocs(hashes))
 		return false;
-	}
 	if (nentries != tc->count) {
 		printf("    got %zu entries, expected %zu\n", nentries, tc->count);
 		return false;
