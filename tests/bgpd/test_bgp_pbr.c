@@ -359,6 +359,18 @@ struct icmp_case {
 	  .compare_operator = OPERATOR_COMPARE_EQUAL_TO,                                          \
 	  .unary_operator = OPERATOR_UNARY_OR }
 
+#define ICMP_RANGE(lo, hi)                                                                         \
+	{                                                                                          \
+		{ .value = (lo),                                                                   \
+		  .compare_operator = OPERATOR_COMPARE_GREATER_THAN | OPERATOR_COMPARE_EQUAL_TO }, \
+		{                                                                                  \
+			.value = (hi),                                                             \
+			.compare_operator = OPERATOR_COMPARE_LESS_THAN |                           \
+					    OPERATOR_COMPARE_EQUAL_TO,                             \
+			.unary_operator = OPERATOR_UNARY_AND                                       \
+		}                                                                                  \
+	}
+
 /* Two DSCP values cause the same filter to be expanded twice. */
 static const struct icmp_case icmp_cases[] = {
 	{ .description = "ICMP type and code lists give every combination",
@@ -416,20 +428,24 @@ static const struct icmp_case icmp_cases[] = {
 		    .icmp_code = { EQ(0) } },
 	  .expected = { { .type = 3, .code = 0 }, { .type = 11, .code = 0 } },
 	  .count = 2 },
+	{ .description = "ICMP type list preserves the code range",
+	  .kind = BOUNDARY,
+	  .rule = { .match_icmp_type_num = 2,
+		    .icmp_type = { EQ(3), EQ(11) },
+		    .match_icmp_code_num = 2,
+		    .icmp_code = ICMP_RANGE(1, 5) },
+	  .expected = { { .type = 3, .code = 1, .code_max = 5 },
+			{ .type = 11, .code = 1, .code_max = 5 } },
+	  .count = 2 },
 	{ .description = "ICMP type range with a code list is rejected",
 	  .kind = NEGATIVE,
 	  .rejected = true,
 	  .rule = { .match_icmp_type_num = 2,
-		    .icmp_type = { { .value = 3,
-				     .compare_operator = OPERATOR_COMPARE_GREATER_THAN |
-							 OPERATOR_COMPARE_EQUAL_TO },
-				   { .value = 5,
-				     .compare_operator = OPERATOR_COMPARE_LESS_THAN |
-							 OPERATOR_COMPARE_EQUAL_TO,
-				     .unary_operator = OPERATOR_UNARY_AND } },
+		    .icmp_type = ICMP_RANGE(3, 5),
 		    .match_icmp_code_num = 2,
 		    .icmp_code = { EQ(1), EQ(2) } } },
 };
+#undef ICMP_RANGE
 #undef EQ
 
 static bool run_icmp_case(const struct icmp_case *tc)
