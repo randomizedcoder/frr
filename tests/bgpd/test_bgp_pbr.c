@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * BGP Flowspec PBR debug output and protocol-specific withdrawal.
+ * BGP Flowspec PBR: policy-route debug output, ICMP enumeration and withdrawal.
  *
  * bgp_pbr_dump_entry() runs with "debug bgp zebra" for every Flowspec
  * policy route installed or removed. It builds the match description in a
@@ -8,8 +8,9 @@
  * DSCP, flow label); the description must never overrun that buffer and
  * must show every field.
  *
- * Include bgp_pbr.c to capture debug output and stub Zebra sends.
- * Run each dump case in a child process to isolate crashes.
+ * bgp_pbr.c is included so the static function can be called directly, and
+ * zlog_debug() is redirected to capture the message. Each dump case runs in a
+ * child process so that a crash fails only that case.
  */
 
 #include <zebra.h>
@@ -46,15 +47,42 @@ static void test_zlog_debug(const char *fmt, ...)
 	va_end(ap);
 }
 
-#define bgp_send_pbr_ipset_match(match, install)       ((void)0)
-#define bgp_send_pbr_ipset_entry_match(entry, install) ((void)0)
-#define bgp_send_pbr_iptable(action, match, install)   ((void)0)
+/* The ipset entry encodes ICMP type and code as source and destination
+ * port ranges. A zero maximum denotes an exact match, including exact 0.
+ */
+struct icmp_entry {
+	uint16_t type, type_max, code, code_max;
+	uint8_t dscp;
+};
+
+static struct icmp_entry entries[4];
+static size_t nentries;
+
+static void record_entry(struct bgp_pbr_match_entry *entry, bool install)
+{
+	if (!install)
+		return;
+
+	if (nentries < array_size(entries))
+		entries[nentries] = (struct icmp_entry){
+			.type = entry->src_port_min,
+			.type_max = entry->src_port_max,
+			.code = entry->dst_port_min,
+			.code_max = entry->dst_port_max,
+			.dscp = entry->backpointer->dscp_value,
+		};
+	nentries++;
+}
+
+#define bgp_send_pbr_ipset_match(match, install)     ((void)0)
+#define bgp_send_pbr_iptable(action, match, install) ((void)0)
+#define bgp_send_pbr_ipset_entry_match		     record_entry
 #undef zlog_debug
 #define zlog_debug test_zlog_debug
 #include "bgpd/bgp_pbr.c"
 #undef zlog_debug
-#undef bgp_send_pbr_iptable
 #undef bgp_send_pbr_ipset_entry_match
+#undef bgp_send_pbr_iptable
 #undef bgp_send_pbr_ipset_match
 
 /* need these to link in libbgp */
@@ -321,6 +349,166 @@ static int run_case(const struct tcase *tc)
 	return strcmp(captured, expected) ? EXIT_MISMATCH : EXIT_MATCH;
 }
 
+struct icmp_case {
+	const char *description;
+	enum kind kind;
+	struct bgp_pbr_entry_main rule;
+	struct icmp_entry expected[array_size(entries)];
+	size_t count;
+	bool rejected;
+};
+
+#define EQ(v)                                                                                     \
+	{ .value = (v),                                                                           \
+	  .compare_operator = OPERATOR_COMPARE_EQUAL_TO,                                          \
+	  .unary_operator = OPERATOR_UNARY_OR }
+
+#define ICMP_RANGE(lo, hi)                                                                         \
+	{                                                                                          \
+		{ .value = (lo),                                                                   \
+		  .compare_operator = OPERATOR_COMPARE_GREATER_THAN | OPERATOR_COMPARE_EQUAL_TO }, \
+		{                                                                                  \
+			.value = (hi),                                                             \
+			.compare_operator = OPERATOR_COMPARE_LESS_THAN |                           \
+					    OPERATOR_COMPARE_EQUAL_TO,                             \
+			.unary_operator = OPERATOR_UNARY_AND                                       \
+		}                                                                                  \
+	}
+
+/* Two DSCP values cause the same filter to be expanded twice. */
+static const struct icmp_case icmp_cases[] = {
+	{ .description = "ICMP type and code lists give every combination",
+	  .kind = POSITIVE,
+	  .rule = { .match_icmp_type_num = 2,
+		    .icmp_type = { EQ(3), EQ(11) },
+		    .match_icmp_code_num = 2,
+		    .icmp_code = { EQ(1), EQ(2) } },
+	  .expected = { { .type = 3, .code = 1 },
+			{ .type = 3, .code = 2 },
+			{ .type = 11, .code = 1 },
+			{ .type = 11, .code = 2 } },
+	  .count = 4 },
+	{ .description = "ICMP type list without a code matches any code",
+	  .kind = BOUNDARY,
+	  .rule = { .match_icmp_type_num = 2, .icmp_type = { EQ(3), EQ(11) } },
+	  .expected = { { .type = 3, .code_max = 255 }, { .type = 11, .code_max = 255 } },
+	  .count = 2 },
+	{ .description = "ICMP code list without a type matches any type",
+	  .kind = BOUNDARY,
+	  .rule = { .match_icmp_code_num = 2, .icmp_code = { EQ(1), EQ(2) } },
+	  .expected = { { .type_max = 255, .code = 1 }, { .type_max = 255, .code = 2 } },
+	  .count = 2 },
+	{ .description = "ICMP code list keeps the type for both DSCP values",
+	  .kind = CORNER,
+	  .rule = { .match_icmp_type_num = 1,
+		    .icmp_type = { EQ(3) },
+		    .match_icmp_code_num = 2,
+		    .icmp_code = { EQ(1), EQ(2) },
+		    .match_dscp_num = 2,
+		    .dscp = { EQ(10), EQ(20) } },
+	  .expected = { { .type = 3, .code = 1, .dscp = 10 },
+			{ .type = 3, .code = 2, .dscp = 10 },
+			{ .type = 3, .code = 1, .dscp = 20 },
+			{ .type = 3, .code = 2, .dscp = 20 } },
+	  .count = 4 },
+	{ .description = "ICMP type list keeps the code for both DSCP values",
+	  .kind = CORNER,
+	  .rule = { .match_icmp_type_num = 2,
+		    .icmp_type = { EQ(3), EQ(11) },
+		    .match_icmp_code_num = 1,
+		    .icmp_code = { EQ(1) },
+		    .match_dscp_num = 2,
+		    .dscp = { EQ(10), EQ(20) } },
+	  .expected = { { .type = 3, .code = 1, .dscp = 10 },
+			{ .type = 11, .code = 1, .dscp = 10 },
+			{ .type = 3, .code = 1, .dscp = 20 },
+			{ .type = 11, .code = 1, .dscp = 20 } },
+	  .count = 4 },
+	{ .description = "ICMP type list with code zero matches only code zero",
+	  .kind = BOUNDARY,
+	  .rule = { .match_icmp_type_num = 2,
+		    .icmp_type = { EQ(3), EQ(11) },
+		    .match_icmp_code_num = 1,
+		    .icmp_code = { EQ(0) } },
+	  .expected = { { .type = 3, .code = 0 }, { .type = 11, .code = 0 } },
+	  .count = 2 },
+	{ .description = "ICMP type list preserves the code range",
+	  .kind = BOUNDARY,
+	  .rule = { .match_icmp_type_num = 2,
+		    .icmp_type = { EQ(3), EQ(11) },
+		    .match_icmp_code_num = 2,
+		    .icmp_code = ICMP_RANGE(1, 5) },
+	  .expected = { { .type = 3, .code = 1, .code_max = 5 },
+			{ .type = 11, .code = 1, .code_max = 5 } },
+	  .count = 2 },
+	{ .description = "ICMP type range with a code list is rejected",
+	  .kind = NEGATIVE,
+	  .rejected = true,
+	  .rule = { .match_icmp_type_num = 2,
+		    .icmp_type = ICMP_RANGE(3, 5),
+		    .match_icmp_code_num = 2,
+		    .icmp_code = { EQ(1), EQ(2) } } },
+};
+#undef ICMP_RANGE
+#undef EQ
+
+static bool run_icmp_case(const struct icmp_case *tc)
+{
+	static struct bgp bgp;
+	struct bgp_path_info path = {};
+	struct bgp_pbr_entry_main api = tc->rule;
+
+	api.type = BGP_PBR_IPSET;
+	api.afi = AFI_IP;
+	api.match_bitmask = PREFIX_SRC_PRESENT;
+	str2prefix("192.0.2.0/24", &api.src_prefix);
+	api.action_num = 1;
+	api.actions[0].action = ACTION_TRAFFICRATE; /* zero rate means drop */
+	if (bgp_pbr_validate_policy_route(&api) == tc->rejected) {
+		printf("    rule %s\n", tc->rejected ? "accepted" : "rejected");
+		return false;
+	}
+	if (tc->rejected)
+		return true;
+
+	nentries = 0;
+	bgp_pbr_init(&bgp);
+	bgp_pbr_handle_entry(&bgp, &path, &api, true);
+	bgp_pbr_cleanup(&bgp);
+
+	if (nentries != tc->count) {
+		printf("    got %zu entries, expected %zu\n", nentries, tc->count);
+		return false;
+	}
+	/* Each expected entry must occur exactly once, in any order. */
+	for (size_t i = 0; i < tc->count; i++) {
+		const struct icmp_entry *want = &tc->expected[i];
+		unsigned int matches = 0;
+
+		for (size_t j = 0; j < nentries; j++) {
+			const struct icmp_entry *got = &entries[j];
+
+			if (got->type == want->type && got->type_max == want->type_max &&
+			    got->code == want->code && got->code_max == want->code_max &&
+			    got->dscp == want->dscp)
+				matches++;
+		}
+		if (matches != 1) {
+			printf("    expected type %u:%u code %u:%u DSCP %u once, got %u\n",
+			       want->type, want->type_max, want->code, want->code_max, want->dscp,
+			       matches);
+			for (size_t j = 0; j < nentries; j++) {
+				const struct icmp_entry *got = &entries[j];
+
+				printf("    sent type %u:%u code %u:%u DSCP %u\n", got->type,
+				       got->type_max, got->code, got->code_max, got->dscp);
+			}
+			return false;
+		}
+	}
+	return true;
+}
+
 static bool test_protocol_withdrawal(void)
 {
 	static struct bgp bgp;
@@ -424,11 +612,22 @@ int main(int argc, char **argv)
 			failures++;
 	}
 
+	for (size_t i = 0; i < array_size(icmp_cases); i++) {
+		const struct icmp_case *tc = &icmp_cases[i];
+
+		ok = run_icmp_case(tc);
+		printf("[%-8s] %s ... %s\n", kind2str[tc->kind], tc->description,
+		       ok ? "OK" : "failed");
+		if (!ok)
+			failures++;
+	}
+
 	ok = test_protocol_withdrawal();
 	printf("[positive] TCP withdrawal leaves UDP ... %s\n", ok ? "OK" : "failed");
 	if (!ok)
 		failures++;
 
-	printf("\n%d of %zu cases failed\n", failures, array_size(tcases) + 1);
+	printf("\n%d of %zu cases failed\n", failures,
+	       array_size(tcases) + array_size(icmp_cases) + 1);
 	return failures ? 1 : 0;
 }

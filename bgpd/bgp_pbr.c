@@ -1994,73 +1994,52 @@ static uint8_t bgp_pbr_next_type_entry(uint8_t type_entry)
 }
 
 static void bgp_pbr_icmp_action(struct bgp *bgp, struct bgp_path_info *path,
-				struct bgp_pbr_filter *bpf,
-				struct bgp_pbr_or_filter *bpof, bool add,
-				struct nexthop *nh, float *rate)
+				const struct bgp_pbr_filter *input, struct bgp_pbr_or_filter *bpof,
+				bool add, struct nexthop *nh, float *rate)
 {
-	struct bgp_pbr_range_port srcp, dstp;
+	struct bgp_pbr_filter filter;
+	struct bgp_pbr_range_port srcp = {}, dstp = {};
 	struct bgp_pbr_val_mask *icmp_type, *icmp_code;
 	struct listnode *tnode, *cnode;
 
-	if (!bpf)
-		return;
-	if (bpf->protocol != IPPROTO_ICMP)
+	if (!input || input->protocol != IPPROTO_ICMP)
 		return;
 
-	memset(&srcp, 0, sizeof(srcp));
-	memset(&dstp, 0, sizeof(dstp));
-	bpf->src_port = &srcp;
-	bpf->dst_port = &dstp;
-	/* parse icmp type and lookup appropriate icmp code
-	 * if no icmp code found, create as many entryes as
-	 * there are listed icmp codes for that icmp type
-	 */
+	filter = *input;
+	if (!filter.src_port)
+		filter.src_port = &srcp;
+	if (!filter.dst_port)
+		filter.dst_port = &dstp;
+
 	if (!bpof->icmp_type) {
-		srcp.min_port = 0;
-		srcp.max_port = 255;
+		srcp.max_port = UINT8_MAX;
 		for (ALL_LIST_ELEMENTS_RO(bpof->icmp_code, cnode, icmp_code)) {
 			dstp.min_port = icmp_code->val;
 			if (add)
-				bgp_pbr_policyroute_add_to_zebra_unit(
-					bgp, path, bpf, nh, rate);
+				bgp_pbr_policyroute_add_to_zebra_unit(bgp, path, &filter, nh, rate);
 			else
-				bgp_pbr_policyroute_remove_from_zebra_unit(
-					bgp, path, bpf);
+				bgp_pbr_policyroute_remove_from_zebra_unit(bgp, path, &filter);
 		}
 		return;
 	}
 	for (ALL_LIST_ELEMENTS_RO(bpof->icmp_type, tnode, icmp_type)) {
 		srcp.min_port = icmp_type->val;
-		srcp.max_port = 0;
-		dstp.max_port = 0;
-		/* only icmp type. create an entry only with icmp type */
 		if (!bpof->icmp_code) {
-			/* icmp type is not one of the above
-			 * forge an entry only based on the icmp type
-			 */
-			dstp.min_port = 0;
-			dstp.max_port = 255;
+			dstp.max_port = UINT8_MAX;
 			if (add)
-				bgp_pbr_policyroute_add_to_zebra_unit(
-					bgp, path, bpf, nh, rate);
+				bgp_pbr_policyroute_add_to_zebra_unit(bgp, path, &filter, nh, rate);
 			else
-				bgp_pbr_policyroute_remove_from_zebra_unit(
-					bgp, path, bpf);
+				bgp_pbr_policyroute_remove_from_zebra_unit(bgp, path, &filter);
 			continue;
 		}
 		for (ALL_LIST_ELEMENTS_RO(bpof->icmp_code, cnode, icmp_code)) {
 			dstp.min_port = icmp_code->val;
 			if (add)
-				bgp_pbr_policyroute_add_to_zebra_unit(
-					bgp, path, bpf, nh, rate);
+				bgp_pbr_policyroute_add_to_zebra_unit(bgp, path, &filter, nh, rate);
 			else
-				bgp_pbr_policyroute_remove_from_zebra_unit(
-					bgp, path, bpf);
+				bgp_pbr_policyroute_remove_from_zebra_unit(bgp, path, &filter);
 		}
 	}
-
-	bpf->src_port = NULL;
-	bpf->dst_port = NULL;
 }
 
 static void bgp_pbr_policyroute_remove_from_zebra_recursive(
