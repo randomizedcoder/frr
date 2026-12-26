@@ -364,10 +364,15 @@ static bool test_protocol_withdrawal(void)
 
 #define GT OPERATOR_COMPARE_GREATER_THAN
 #define EQ OPERATOR_COMPARE_EQUAL_TO
-#define LE (OPERATOR_COMPARE_LESS_THAN | EQ)
+#define LT  OPERATOR_COMPARE_LESS_THAN
+#define LE  (LT | EQ)
 #define GE (GT | EQ)
+#define AND OPERATOR_UNARY_AND
+#define OR  OPERATOR_UNARY_OR
 
-/* Ranges as installed; a maximum of 0 is an exact match on the minimum. */
+/* Ranges as installed; a maximum of 0 is an exact match on the minimum.
+ * Rules that would lose their match must be rejected.
+ */
 /* clang-format off */
 static const struct {
 	const char *description;
@@ -381,7 +386,7 @@ static const struct {
 	  { .match_dst_port_num = 1, .dst_port = { { 1024, GE } } },
 	  "net,port src 0-0 dst 1024-65535" },
 	{ "destination ports 80 to 443",
-	  { .match_dst_port_num = 2, .dst_port = { { 80, GE }, { 443, LE } } },
+	  { .match_dst_port_num = 2, .dst_port = { { 80, GE }, { 443, LE, AND } } },
 	  "net,port src 0-0 dst 80-443" },
 	{ "destination port 443",
 	  { .match_dst_port_num = 1, .dst_port = { { 443, EQ } } },
@@ -390,6 +395,52 @@ static const struct {
 	  { .match_icmp_type_num = 1, .icmp_type = { { 128, GE } },
 	    .match_icmp_code_num = 1, .icmp_code = { { 3, GT } } },
 	  "net,port src 128-255 dst 4-255" },
+	{ "source port 0",
+	  { .match_src_port_num = 1, .src_port = { { 0, EQ } } },
+	  "rejected" },
+	{ "destination ports below 1",
+	  { .match_dst_port_num = 1, .dst_port = { { 1, LT } } },
+	  "rejected" },
+	{ "destination ports below 0",
+	  { .match_dst_port_num = 1, .dst_port = { { 0, LT } } },
+	  "rejected" },
+	{ "destination ports above 65535",
+	  { .match_dst_port_num = 1, .dst_port = { { 65535, GT } } },
+	  "rejected" },
+	{ "either port up to 0",
+	  { .match_port_num = 1, .port = { { 0, LE } } },
+	  "rejected" },
+	{ "ICMP type, no operator",
+	  { .match_icmp_type_num = 1, .icmp_type = { { 8, 0 } } },
+	  "rejected" },
+	{ "packet length 0",
+	  { .match_packet_length_num = 1, .packet_length = { { 0, EQ } } },
+	  "rejected" },
+	{ "destination ports from 80 and up to 0",
+	  { .match_dst_port_num = 2, .dst_port = { { 80, GE }, { 0, LE, AND } } },
+	  "rejected" },
+	{ "destination ports from 80 or up to 443",
+	  { .match_dst_port_num = 2, .dst_port = { { 80, GE }, { 443, LE, OR } } },
+	  "rejected" },
+	{ "destination ports up to 80 and up to 443",
+	  { .match_dst_port_num = 2, .dst_port = { { 80, LE }, { 443, LE, AND } } },
+	  "rejected" },
+	{ "ICMP type 300",
+	  { .match_icmp_type_num = 1, .icmp_type = { { 300, EQ } } },
+	  "rejected" },
+	{ "ICMP codes above 255",
+	  { .match_icmp_code_num = 1, .icmp_code = { { 255, GT } } },
+	  "rejected" },
+	{ "ICMP types from 8 or up to 3",
+	  { .match_icmp_type_num = 2, .icmp_type = { { 8, GE }, { 3, LE, OR } } },
+	  "rejected" },
+	{ "packet length 100 and 200",
+	  { .match_packet_length_num = 2, .packet_length = { { 100, EQ }, { 200, EQ, AND } } },
+	  "rejected" },
+	{ "ICMP type 0, code 0",
+	  { .match_icmp_type_num = 1, .icmp_type = { { 0, EQ } },
+	    .match_icmp_code_num = 1, .icmp_code = { { 0, EQ } } },
+	  "net,port src 0-0 dst 0-0" },
 };
 /* clang-format on */
 
@@ -411,6 +462,9 @@ static bool test_range(size_t i)
 	str2prefix("192.0.2.0/24", &api.src_prefix);
 	api.action_num = 1;
 	api.actions[0].action = ACTION_TRAFFICRATE; /* rate 0: drop */
+
+	if (!bgp_pbr_validate_policy_route(&api))
+		return strcmp("rejected", range_cases[i].expected) == 0;
 
 	bgp_pbr_init(&bgp);
 	bgp_pbr_handle_entry(&bgp, &path, &api, true);
