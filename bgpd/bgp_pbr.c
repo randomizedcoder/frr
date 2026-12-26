@@ -350,6 +350,17 @@ static bool bgp_pbr_extract_enumerate_unary(struct bgp_pbr_match_val list[],
 		if (i != 0 && list[i].unary_operator !=
 		    unary_operator)
 			return false;
+		/* installed as no match on the length */
+		if (type_entry == FLOWSPEC_PKT_LEN && list[i].value == 0)
+			return false;
+		if ((type_entry == FLOWSPEC_ICMP_TYPE || type_entry == FLOWSPEC_ICMP_CODE) &&
+		    list[i].value > UINT8_MAX)
+			return false;
+		/* a bound is not a single value */
+		if (CHECK_FLAG(list[i].compare_operator, OPERATOR_COMPARE_EQUAL_TO) &&
+		    CHECK_FLAG(list[i].compare_operator,
+			       OPERATOR_COMPARE_LESS_THAN | OPERATOR_COMPARE_GREATER_THAN))
+			return false;
 		if (!CHECK_FLAG(list[i].compare_operator, OPERATOR_COMPARE_EQUAL_TO) &&
 		    !CHECK_FLAG(list[i].compare_operator, OPERATOR_COMPARE_EXACT_MATCH)) {
 			if (CHECK_FLAG(list[i].compare_operator, OPERATOR_COMPARE_LESS_THAN) &&
@@ -458,6 +469,12 @@ static bool bgp_pbr_extract(struct bgp_pbr_match_val list[],
 	if (num > 2)
 		return false;
 	for (i = 0; i < num; i++) {
+		/* these never match */
+		if (!list[i].compare_operator ||
+		    (list[i].value == 0 && list[i].compare_operator == OPERATOR_COMPARE_LESS_THAN) ||
+		    (list[i].value == UINT16_MAX &&
+		     list[i].compare_operator == OPERATOR_COMPARE_GREATER_THAN))
+			return false;
 		if (i != 0 && (list[i].compare_operator ==
 			       OPERATOR_COMPARE_EQUAL_TO))
 			return false;
@@ -493,12 +510,27 @@ static bool bgp_pbr_extract(struct bgp_pbr_match_val list[],
 	if (range && num == 1 &&
 	    CHECK_FLAG(list[0].compare_operator, OPERATOR_COMPARE_GREATER_THAN))
 		range->max_port = UINT16_MAX;
+	/* two parts must be a lower and an upper bound, joined by AND */
+	if (num == 2 && (list[1].unary_operator != OPERATOR_UNARY_AND ||
+			 !CHECK_FLAG(list[0].compare_operator ^ list[1].compare_operator,
+				     OPERATOR_COMPARE_LESS_THAN) ||
+			 (range && range->min_port > range->max_port)))
+		return false;
 	return true;
+}
+
+/* A range of only 0 is installed as no match at all, so refuse it. */
+static bool bgp_pbr_validate_range(struct bgp_pbr_match_val list[], int num)
+{
+	struct bgp_pbr_range_port range;
+
+	return bgp_pbr_extract(list, num, &range) && (num == 0 || range.min_port || range.max_port);
 }
 
 static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 {
 	bool enumerate_icmp = false;
+	struct bgp_pbr_range_port range;
 
 	if (api->type ==  BGP_PBR_UNDEFINED) {
 		if (BGP_DEBUG(pbr, PBR))
@@ -537,12 +569,12 @@ static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 				   api->match_protocol_num);
 		return 0;
 	}
-	if (!bgp_pbr_extract(api->src_port, api->match_src_port_num, NULL)) {
+	if (!bgp_pbr_validate_range(api->src_port, api->match_src_port_num)) {
 		if (BGP_DEBUG(pbr, PBR))
 			zlog_debug("BGP: match src port operations:too complex. ignoring.");
 		return 0;
 	}
-	if (!bgp_pbr_extract(api->dst_port, api->match_dst_port_num, NULL)) {
+	if (!bgp_pbr_validate_range(api->dst_port, api->match_dst_port_num)) {
 		if (BGP_DEBUG(pbr, PBR))
 			zlog_debug("BGP: match dst port operations:too complex. ignoring.");
 		return 0;
@@ -556,7 +588,8 @@ static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 			zlog_debug("BGP: match tcp flags:too complex. ignoring.");
 		return 0;
 	}
-	if (!bgp_pbr_extract(api->icmp_type, api->match_icmp_type_num, NULL)) {
+	if (!bgp_pbr_extract(api->icmp_type, api->match_icmp_type_num, &range) ||
+	    range.min_port > UINT8_MAX) {
 		if (!bgp_pbr_extract_enumerate(api->icmp_type,
 					       api->match_icmp_type_num,
 					       OPERATOR_UNARY_OR, NULL,
@@ -567,7 +600,8 @@ static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 		}
 		enumerate_icmp = true;
 	}
-	if (!bgp_pbr_extract(api->icmp_code, api->match_icmp_code_num, NULL)) {
+	if (!bgp_pbr_extract(api->icmp_code, api->match_icmp_code_num, &range) ||
+	    range.min_port > UINT8_MAX) {
 		if (!bgp_pbr_extract_enumerate(api->icmp_code,
 					       api->match_icmp_code_num,
 					       OPERATOR_UNARY_OR, NULL,
@@ -582,7 +616,7 @@ static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 			return 0;
 		}
 	}
-	if (!bgp_pbr_extract(api->port, api->match_port_num, NULL)) {
+	if (!bgp_pbr_validate_range(api->port, api->match_port_num)) {
 		if (BGP_DEBUG(pbr, PBR))
 			zlog_debug("BGP: match port operations:too complex. ignoring.");
 		return 0;
@@ -590,14 +624,11 @@ static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 	if (api->match_packet_length_num) {
 		bool ret;
 
-		ret = bgp_pbr_extract(api->packet_length,
-				      api->match_packet_length_num, NULL);
+		ret = bgp_pbr_validate_range(api->packet_length, api->match_packet_length_num);
 		if (!ret)
 			ret = bgp_pbr_extract_enumerate(api->packet_length,
-						api->match_packet_length_num,
-						OPERATOR_UNARY_OR
-						| OPERATOR_UNARY_AND,
-						NULL, FLOWSPEC_PKT_LEN);
+							api->match_packet_length_num,
+							OPERATOR_UNARY_OR, NULL, FLOWSPEC_PKT_LEN);
 		if (!ret) {
 			if (BGP_DEBUG(pbr, PBR))
 				zlog_debug("BGP: match packet length operations:too complex. ignoring.");
