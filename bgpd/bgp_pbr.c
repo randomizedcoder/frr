@@ -2053,8 +2053,11 @@ static void bgp_pbr_icmp_action(struct bgp *bgp, struct bgp_path_info *path,
 
 	memset(&srcp, 0, sizeof(srcp));
 	memset(&dstp, 0, sizeof(dstp));
-	bpf->src_port = &srcp;
-	bpf->dst_port = &dstp;
+	/* keep the match on a type or code that is not a list */
+	if (!bpf->src_port)
+		bpf->src_port = &srcp;
+	if (!bpf->dst_port)
+		bpf->dst_port = &dstp;
 	/* parse icmp type and lookup appropriate icmp code
 	 * if no icmp code found, create as many entryes as
 	 * there are listed icmp codes for that icmp type
@@ -2071,7 +2074,7 @@ static void bgp_pbr_icmp_action(struct bgp *bgp, struct bgp_path_info *path,
 				bgp_pbr_policyroute_remove_from_zebra_unit(
 					bgp, path, bpf);
 		}
-		return;
+		goto done;
 	}
 	for (ALL_LIST_ELEMENTS_RO(bpof->icmp_type, tnode, icmp_type)) {
 		srcp.min_port = icmp_type->val;
@@ -2103,8 +2106,11 @@ static void bgp_pbr_icmp_action(struct bgp *bgp, struct bgp_path_info *path,
 		}
 	}
 
-	bpf->src_port = NULL;
-	bpf->dst_port = NULL;
+done:
+	if (bpf->src_port == &srcp)
+		bpf->src_port = NULL;
+	if (bpf->dst_port == &dstp)
+		bpf->dst_port = NULL;
 }
 
 static void bgp_pbr_policyroute_remove_from_zebra_recursive(

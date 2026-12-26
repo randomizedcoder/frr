@@ -397,6 +397,24 @@ static const struct {
 	  { .match_icmp_type_num = 1, .icmp_type = { { 128, GE } },
 	    .match_icmp_code_num = 1, .icmp_code = { { 3, GT } } },
 	  "net,port src 128-255 dst 4-255", SRC_RANGE | DST_RANGE },
+	{ "ICMP type 3, codes 1 or 2, two DSCP values",
+	  { .match_icmp_type_num = 1, .icmp_type = { { 3, EQ } },
+	    .match_icmp_code_num = 2, .icmp_code = { { 1, EQ }, { 2, EQ, OR } },
+	    .match_dscp_num = 2, .dscp = { { 10, EQ }, { 20, EQ, OR } } },
+	  "net,port src 3-0 dst 1-0 src 3-0 dst 1-0 src 3-0 dst 2-0 src 3-0 dst 2-0",
+	  MATCH_PORT_SRC_SET | MATCH_PORT_DST_SET },
+	{ "ICMP types 3 or 11, code 0, two DSCP values",
+	  { .match_icmp_type_num = 2, .icmp_type = { { 3, EQ }, { 11, EQ, OR } },
+	    .match_icmp_code_num = 1, .icmp_code = { { 0, EQ } },
+	    .match_dscp_num = 2, .dscp = { { 10, EQ }, { 20, EQ, OR } } },
+	  "net,port src 3-0 dst 0-0 src 3-0 dst 0-0 src 11-0 dst 0-0 src 11-0 dst 0-0",
+	  MATCH_PORT_SRC_SET | MATCH_PORT_DST_SET },
+	{ "ICMP types 3 or 11, any code",
+	  { .match_icmp_type_num = 2, .icmp_type = { { 3, EQ }, { 11, EQ, OR } } },
+	  "net,port src 3-0 dst 0-255 src 11-0 dst 0-255", MATCH_PORT_SRC_SET | DST_RANGE },
+	{ "ICMP codes 1 or 2, any type",
+	  { .match_icmp_code_num = 2, .icmp_code = { { 1, EQ }, { 2, EQ, OR } } },
+	  "net,port src 0-255 dst 1-0 src 0-255 dst 2-0", SRC_RANGE | MATCH_PORT_DST_SET },
 	{ "source ports above 0",
 	  { .match_src_port_num = 1, .src_port = { { 0, GT } } },
 	  "net,port src 1-65535 dst 0-0", SRC_RANGE },
@@ -435,6 +453,12 @@ static const struct {
 };
 /* clang-format on */
 
+static int entry_cmp(const struct bgp_pbr_match_entry **a, const struct bgp_pbr_match_entry **b)
+{
+	return numcmp((*a)->src_port_min, (*b)->src_port_min)
+		       ?: numcmp((*a)->dst_port_min, (*b)->dst_port_min);
+}
+
 /* Install and withdraw through the Flowspec entry point. */
 static bool test_range(size_t i)
 {
@@ -444,7 +468,9 @@ static bool test_range(size_t i)
 	struct list *matches, *entries;
 	struct bgp_pbr_match *bpm;
 	struct bgp_pbr_match_entry *bpme;
-	char got[128] = "unexpected entry count";
+	struct listnode *node, *n;
+	char got[128] = "nothing";
+	size_t len = 0;
 	uint32_t flags = 0;
 	unsigned long left;
 
@@ -463,17 +489,24 @@ static bool test_range(size_t i)
 	bgp_pbr_init(&bgp);
 	bgp_pbr_handle_entry(&bgp, &path, &api, true);
 	matches = hash_to_list(bgp.pbr_match_hash);
-	bpm = listnode_head(matches);
-	if (listcount(matches) != 1 || !bpm || hashcount(bpm->entry_hash) != 1)
-		goto withdraw;
-	flags = bpm->flags & (SRC_RANGE | DST_RANGE);
-	entries = hash_to_list(bpm->entry_hash);
-	bpme = listnode_head(entries);
-	snprintfrr(got, sizeof(got), "%s src %u-%u dst %u-%u",
-		   bpm->type == IPSET_NET_PORT ? "net,port" : "net", bpme->src_port_min,
-		   bpme->src_port_max, bpme->dst_port_min, bpme->dst_port_max);
+	entries = list_new();
+	for (ALL_LIST_ELEMENTS_RO(matches, node, bpm)) {
+		struct list *l = hash_to_list(bpm->entry_hash);
+
+		if (!len)
+			len = snprintfrr(got, sizeof(got), "%s",
+					 bpm->type == IPSET_NET_PORT ? "net,port" : "net");
+		flags |= bpm->flags & (SRC_RANGE | DST_RANGE);
+		for (ALL_LIST_ELEMENTS_RO(l, n, bpme))
+			listnode_add(entries, bpme);
+		list_delete(&l);
+	}
+	list_sort(entries, (int (*)(const void **, const void **))entry_cmp);
+	for (ALL_LIST_ELEMENTS_RO(entries, node, bpme))
+		len += snprintfrr(got + len, sizeof(got) - len, " src %u-%u dst %u-%u",
+				  bpme->src_port_min, bpme->src_port_max, bpme->dst_port_min,
+				  bpme->dst_port_max);
 	list_delete(&entries);
-withdraw:
 	list_delete(&matches);
 
 	bgp_pbr_handle_entry(&bgp, &path, &api, false);
