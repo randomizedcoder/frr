@@ -1040,6 +1040,7 @@ extern int bgp_path_info_cmp_compatible(struct bgp *bgp,
 extern void bgp_attr_add_llgr_community(struct attr *attr);
 extern void bgp_attr_add_gshut_community(struct attr *attr);
 
+extern void bgp_path_info_move_to_head(struct bgp_dest *dest, struct bgp_path_info *pi);
 extern void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 			       struct bgp_maxpaths_cfg *mpath_cfg,
 			       struct bgp_path_info_pair *result, afi_t afi,
